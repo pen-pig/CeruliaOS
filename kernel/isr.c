@@ -4,6 +4,7 @@
 #include "task.h"
 #include "net.h"
 #include "webipc.h"
+#include "irqflags.h"
 
 extern void irq0();
 extern void irq1();
@@ -13,6 +14,14 @@ extern void irq15s();
 
 /* PIT 系统时钟 tick 计数（1000Hz，每 tick = 1ms） */
 volatile uint32_t g_pit_ticks = 0;
+static volatile uint32_t g_pit_epoch;
+
+uint64_t pit_monotonic_ms(void) {
+    uint32_t flags = irq_save_disable();
+    uint64_t now = ((uint64_t)g_pit_epoch << 32) | g_pit_ticks;
+    irq_restore(flags);
+    return now;
+}
 
 /* IRQ 上下文标志：irq0/irq11 等处理器入口 ++、收尾 --。
  * -- 必须在 schedule() 之前：schedule 把当前任务帧冻结在被中断任务的
@@ -34,7 +43,7 @@ void pit_init(void) {
  * 任何中断，整个系统的 IRQ 会被这个“睡着了”的任务卡住。 */
 void irq0_handler(uint32_t saved_cs) {
     g_in_irq++;
-    g_pit_ticks++;
+    if (++g_pit_ticks == 0) ++g_pit_epoch;
     outb(0x20, 0x20);   /* 主 PIC EOI（必须在 schedule 之前） */
     task_timer_tick();  /* 唤醒定时睡眠到期的任务（置 READY 后再切换） */
     net_tick();         /* TCP 重传定时器，内部按 100ms 步进 */

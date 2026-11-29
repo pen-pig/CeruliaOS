@@ -1,0 +1,3 @@
+539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b  LICENSE.TXT
+f5dd019603cdbe6a03c2caabad2a85a2ff6782f276f5c69ab1c523ab40fa1551  src/memory.cpp
+7e5a7311db59bccc9e7dc3061c335605ebecfc12df3d4f5427f410c8f9bd34db  src/include/atomic_support.h

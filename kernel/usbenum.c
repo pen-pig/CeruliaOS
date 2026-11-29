@@ -24,6 +24,7 @@
 #include "usbwheel.h"
 #include "usbkeylayout.h"
 #include "usbhc.h"
+#include "usbmsc.h"
 #include "isr.h"
 #include "dmesg.h"
 
@@ -216,13 +217,18 @@ static void parse_config(const uint8_t *c, int n, usb_dev_t *d) {
                 hid->interval=iv;
             }
             /* bulk 端点（attr&3==2）给 MSC 用：IN/OUT 各记第一个 */
-            if (cur_if == d->msc_if && (attr & 0x03u) == 0x02u) {
+            if (cur_if == d->msc_if && (attr & 0x03u) == 0x02u &&
+                (ep&15u) && !(ep&0x70u) && mps && !(mps&0xf800u)) {
+                const uint8_t *comp=c+off+len;
+                int ss=off+len+6<=n && comp[0]==6 && comp[1]==0x30 && comp[2]<=15;
                 if ((ep & 0x80u) != 0u && d->msc_ep_in == 0u) {
                     d->msc_ep_in     = ep;
                     d->msc_ep_in_mps = mps;
+                    if(ss){d->msc_ss_companions|=1u; d->msc_in_burst=comp[2];}
                 } else if ((ep & 0x80u) == 0u && d->msc_ep_out == 0u) {
                     d->msc_ep_out     = ep;
                     d->msc_ep_out_mps = mps;
+                    if(ss){d->msc_ss_companions|=2u; d->msc_out_burst=comp[2];}
                 }
             }
         } else if(type==0x21 && len>=9 && hid) {
@@ -511,6 +517,7 @@ static void publish(int i,const usb_dev_t *d,hub_meta m) {
 
 static void retire(int i) {
     usb_dev_t *d=&g_dev[i];
+    usbmsc_detach(d);
     usbkbd_detach(d);
     usbmouse_detach(d);
     if(d->bus.hc==USBHC_XHCI)xhci_port_stop(d->bus.ctl,d->bus.port);
@@ -803,6 +810,14 @@ static int poll_ehci_roots(void) {
 static void input_service(void *unused) {
     (void)unused;
     for (;;) {
+        /* Do not reset/reuse a slot or issue control commands while a
+         * storage task owns the whole CBW/data/CSW sequence. */
+        if(!usbmsc_try_lock()) {
+            uint32_t flags=irq_save_disable();
+            task_sleep(&input_wq,10);
+            irq_restore(flags);
+            continue;
+        }
         int changed=poll_ehci_roots();
         for(unsigned c=0;c<UHCI_MAX_CTL;c++)changed|=poll_uhci_root(c);
         changed|=poll_ohci_roots();
@@ -856,6 +871,7 @@ static void input_service(void *unused) {
             usbmouse_init();
         }
         usbkbd_sync_leds();
+        usbmsc_unlock();
         uint32_t flags=irq_save_disable();
         task_sleep(&input_wq,75);
         irq_restore(flags);

@@ -27,6 +27,11 @@
 
 /* CMOS 时区偏移：0 = 直接用 CMOS 值（本地时间），8 = 当 UTC 加 +8 */
 #define RTC_TZ_HOURS   0
+/* Signed offset of the actual CMOS time from UTC. This is separate from
+ * the desktop display offset. Default assumes a UTC-configured RTC. */
+#ifndef RTC_CMOS_UTC_OFFSET_MINUTES
+#define RTC_CMOS_UTC_OFFSET_MINUTES 0
+#endif
 
 typedef struct {
     uint16_t year;      /* 完整年份，如 2026 */
@@ -57,6 +62,8 @@ uint16_t rtc_fat_time(const rtc_time_t *t);
 /* 当前时间 -> Unix 秒（1970-01-01 起，本地时间语义，ext4/F2FS inode 用）。
  * RTC 不可用返回 -1，out 不被修改。 */
 int rtc_unix(uint32_t *out);
+/* UTC Unix milliseconds, boot RTC estimate + 64-bit monotonic ticks. */
+int rtc_epoch_ms(uint64_t *out);
 
 /* RTC 不可用时的退路：2026-01-01 00:00（与以前写死的值一致） */
 #define RTC_FALLBACK_DATE   0x5C21u

@@ -9,8 +9,8 @@ os-image.bin、disk.vhd、以及写死在脚本里的 QEMU 端口。两个测试
 隔离办法：每个并行 worker 一个 slot 号（环境变量 EZOS_SLOT，由 run_tests
 在启动子进程时注入）。
 
-  - 端口：每个 slot 独占一段（100 个），段内按需递增分配，分配前探测是否
-    真被占用（有上一轮残留的 QEMU 就跳过）。
+  - 端口：每个 slot 优先使用自己的一段（100 个），跳过无法绑定的端口。
+    Windows 若预留整个范围，改用系统分配的临时端口。
   - 镜像/数据盘：slot>0 时复制一份到 temp/slot<N>/，各写各的。
     **slot 0（也就是不开启并行时）一律用仓库里的原路径**，行为与以前完全
     一致——这样并行功能的风险不会波及默认回归路径。
@@ -44,35 +44,35 @@ _next = [0]
 
 
 def _in_use(port):
-    """端口是否已被监听。用 connect 探测，比 bind 准（bind 会被 TIME_WAIT
-    误导，connect 不会）。"""
-    s = socket.socket()
-    s.settimeout(0.15)
-    try:
-        return s.connect_ex(("127.0.0.1", port)) == 0
-    except OSError:
-        return False
-    finally:
+    """QEMU must be able to bind, even when nobody is listening on a reserved port."""
+    with socket.socket() as s:
         try:
-            s.close()
+            s.bind(("127.0.0.1", port))
         except OSError:
-            pass
+            return True
+    return False
 
 
 def alloc_port(n=1):
-    """分配 n 个本 slot 独占的、当前没人监听的端口。n=1 返回 int，否则 tuple。"""
+    """优先分配本 slot 可绑定的端口。n=1 返回 int，否则 tuple。"""
     out = []
     tried = 0
-    while len(out) < n:
-        if tried >= PORTS_PER_SLOT:
-            raise RuntimeError("slot %d 的端口段（%d..%d）用完了"
-                               % (SLOT, PORT_BASE,
-                                  PORT_BASE + PORTS_PER_SLOT - 1))
+    while len(out) < n and tried < PORTS_PER_SLOT:
         p = PORT_BASE + _next[0]
         _next[0] = (_next[0] + 1) % PORTS_PER_SLOT
         tried += 1
         if not _in_use(p):
             out.append(p)
+    # Keep the temporary listeners open until all ports have been assigned,
+    # so the OS cannot give the same port to two entries in this batch.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        while len(out) < n:
+            s = stack.enter_context(socket.socket())
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+            if p not in out:
+                out.append(p)
     return out[0] if n == 1 else tuple(out)
 
 

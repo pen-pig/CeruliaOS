@@ -1,5 +1,6 @@
 #include "efi.h"
 #include <stddef.h>
+#include "../boot/acpi_handoff.h"
 
 /* GOP 协议 GUID: {9042a9de-23dc-4a38-96fb-7aded080516a} */
 static const EFI_GUID gEfiGraphicsOutputProtocolGuid = {
@@ -94,9 +95,13 @@ static int secure_boot_state(EFI_SYSTEM_TABLE *st) {
 #define GFX_INFO_PHYS 0x5000u
 /* U3: memory map handoff (kernel/pmm.c pmm_apply_uefi_map reads it)
  *   0x5020: uint32 map_size / +0x04 desc_size / +0x08 desc_version / +0x0C data phys
- *   0x5100-0x5FFF: EFI_MEMORY_DESCRIPTOR array (truncated at 0x5FFF) */
+ *   0x5030: "PMM2" tag; 0x5034: full reclaimable KiB;
+ *   0x5038: extended ranges phys; 0x503C: range count.
+ *   0x5100-0x5FFF: native low-pool descriptors then compact extended ranges. */
 #define UEFI_MMAP_PHYS     0x5100u
 #define UEFI_MMAP_MAX      (0x6000u - 0x5100u)
+#define PMM_EXT_LOW        0x04000000u
+#define PMM_EXT_HIGH       0x10000000u
 
 typedef struct {
   UINT32 fb;
@@ -106,14 +111,20 @@ typedef struct {
   UINT32 stride, magic;
   UINT8 unused[12];
   UINT32 map_size, desc_size, desc_ver, map_phys;
-  UINT8 pad[0xd0];
+  UINT32 map_low_complete;
+  UINT32 reclaimable_kib;
+  UINT32 ext_phys, ext_count;
+  acpi_handoff_t acpi;
+  UINT8 pad[0xc0-sizeof(acpi_handoff_t)];
   UINT8 map[UEFI_MMAP_MAX];
 } BOOT_INFO;
 
 _Static_assert(sizeof(BOOT_INFO) == PAGE_BYTES, "one handoff page");
 _Static_assert(offsetof(BOOT_INFO, magic) == 0x10, "UEFI magic offset");
 _Static_assert(offsetof(BOOT_INFO, map_size) == 0x20, "UEFI map header offset");
+_Static_assert(offsetof(BOOT_INFO, map_low_complete) == 0x30, "UEFI map completeness offset");
 _Static_assert(offsetof(BOOT_INFO, map) == 0x100, "UEFI map data offset");
+_Static_assert(GFX_INFO_PHYS+offsetof(BOOT_INFO, acpi)==ACPI_HANDOFF_PHYS,"ACPI handoff offset");
 #if defined(__x86_64__)
 extern const UINT8 efi_x64_thunk[], efi_x64_thunk_end[];
 typedef void (EFIAPI *X64_HANDOFF)(UINTN source, UINT32 size, UINTN info);
@@ -124,6 +135,53 @@ static void my_memcpy(volatile void *dst, const void *src, UINTN n) {
   volatile uint8_t *d = (volatile uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
   for (UINTN i = 0; i < n; ++i) d[i] = s[i];
+}
+
+typedef struct {
+  EFI_GUID guid;
+  const void *table;
+} CONFIG_ENTRY;
+
+static int guid_equal(const EFI_GUID *a,const EFI_GUID *b) {
+  if(a->Data1!=b->Data1 || a->Data2!=b->Data2 || a->Data3!=b->Data3)return 0;
+  for(unsigned i=0;i<8;i++)if(a->Data4[i]!=b->Data4[i])return 0;
+  return 1;
+}
+
+static void capture_acpi(EFI_SYSTEM_TABLE *st,acpi_handoff_t *out) {
+  static const EFI_GUID ids[]={
+    {0x8868e871,0xe4f1,0x11d3,{0xbc,0x22,0,0x80,0xc7,0x3c,0x88,0x81}},
+    {0xeb9d2d30,0x2d88,0x11d3,{0x9a,0x16,0,0x90,0x27,0x3f,0xc1,0x4d}},
+  };
+  const CONFIG_ENTRY *entries=st->ConfigurationTable;
+  if(!entries || st->NumberOfTableEntries>4096)return;
+  /* Prefer the ACPI 2.0 GUID. Copy the root pointer record before EBS
+   * so its own address need not be below 4 GiB or permanently mapped. */
+  for(unsigned kind=0;kind<2;kind++){
+    for(UINTN i=0;i<st->NumberOfTableEntries;i++){
+      if(!guid_equal(&entries[i].guid,&ids[kind]) || !entries[i].table)continue;
+      const UINT8 *p=entries[i].table;
+      static const char sig[]="RSD PTR ";
+      UINT8 sum=0;
+      unsigned j=0;
+      for(;j<8 && p[j]==(UINT8)sig[j];j++){}
+      if(j!=8)continue;
+      for(j=0;j<20;j++)sum+=p[j];
+      if(sum)continue;
+      UINT32 len=20;
+      if(p[15]>=2){
+        len=(UINT32)p[20]|((UINT32)p[21]<<8)|((UINT32)p[22]<<16)|((UINT32)p[23]<<24);
+        if(len<36 || len>ACPI_HANDOFF_MAX)continue;
+        for(j=20;j<len;j++)sum+=p[j];
+        if(sum)continue;
+      } else if(p[15]!=0 || kind==0)continue;
+      my_memcpy(out->rsdp,p,len);
+      out->length=len;
+      out->magic=ACPI_HANDOFF_MAGIC;
+      serial_puts("EZEFI:ACPI RSDP copied\r\n");
+      return;
+    }
+  }
 }
 
 static void capture_gop(EFI_BOOT_SERVICES *BS, BOOT_INFO *boot) {
@@ -241,18 +299,21 @@ static int range_in_map(const UINT8 *map, UINTN size, UINTN stride,
   return 1;
 }
 
-/* Keep the low descriptors first when the fixed handoff page is too small.
- * Never silently omit entries the page allocator depends on. */
+/* Preserve native low-pool descriptors for old kernels. Encode extended
+ * ranges as two words: page-aligned start and end (end bit 0 = RAM).
+ * Even a heavily fragmented firmware map fits more often than a raw copy. */
 static int save_map(BOOT_INFO *boot, const UINT8 *map, UINTN size, UINTN stride, UINT32 ver) {
   UINTN copied = 0;
-  for (int low = 1; low >= 0; --low) {
-    for (UINTN off = 0; off < size; off += stride) {
-      const EFI_MEMORY_DESCRIPTOR *d = (const void *)(map + off);
-      if ((d->PhysicalStart < LOW_KERNEL_END) != low) continue;
-      if (stride > sizeof(boot->map) - copied) {
-        if (low) return 0;
-        break;
-      }
+  UINT64 total = 0;
+  for (UINTN off = 0; off < size; off += stride) {
+    const EFI_MEMORY_DESCRIPTOR *d = (const void *)(map + off);
+    if (reclaims(d) && !(d->Attribute & 0x28000ull) && total < 0x40000000ull)
+      total += d->NumberOfPages < 0x40000000ull ? d->NumberOfPages : 0x40000000ull;
+  }
+  for (UINTN off = 0; off < size; off += stride) {
+    const EFI_MEMORY_DESCRIPTOR *d = (const void *)(map + off);
+    if (d->PhysicalStart < LOW_KERNEL_END && region_end(d) > PMM_START) {
+      if (stride > sizeof(boot->map) - copied) return 0;
       my_memcpy(boot->map + copied, d, stride);
       copied += stride;
     }
@@ -261,6 +322,26 @@ static int save_map(BOOT_INFO *boot, const UINT8 *map, UINTN size, UINTN stride,
   boot->desc_size = (UINT32)stride;
   boot->desc_ver = ver;
   boot->map_phys = UEFI_MMAP_PHYS;
+  boot->map_low_complete = 0;
+  boot->reclaimable_kib = total >= 0x40000000ull ? 0xffffffffu : (UINT32)total * 4u;
+  boot->ext_phys = UEFI_MMAP_PHYS + (UINT32)copied;
+  boot->ext_count = 0;
+  UINT32 ext_count = 0;
+  for (UINTN off = 0; off < size; off += stride) {
+    const EFI_MEMORY_DESCRIPTOR *d = (const void *)(map + off);
+    UINT64 start = d->PhysicalStart, end = region_end(d);
+    if (!d->NumberOfPages || start >= PMM_EXT_HIGH || end <= PMM_EXT_LOW) continue;
+    if (sizeof(boot->map) - copied < 8 || (start & (PAGE_BYTES - 1))) return 1;
+    UINT32 a = start < PMM_EXT_LOW ? PMM_EXT_LOW : (UINT32)start;
+    UINT32 b = end > PMM_EXT_HIGH ? PMM_EXT_HIGH : (UINT32)end;
+    if (reclaims(d) && !(d->Attribute & 0x28000ull)) b |= 1u;
+    my_memcpy(boot->map + copied, &a, 4);
+    my_memcpy(boot->map + copied + 4, &b, 4);
+    copied += 8;
+    ++ext_count;
+  }
+  boot->ext_count = ext_count;
+  boot->map_low_complete = 0x324d4d50u; /* "PMM2" only after all records fit */
   return 1;
 }
 
@@ -396,6 +477,7 @@ EFI_STATUS EFIAPI EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
   BOOT_INFO *boot = (void *)(UINTN)(tmp + kpages * PAGE_BYTES);
   for (UINTN i = 0; i < sizeof(*boot); ++i) ((volatile UINT8 *)boot)[i] = 0;
   boot->magic = UEFI_MAGIC;
+  capture_acpi(ST,&boot->acpi);
   capture_gop(BS, boot);
 
 #if defined(__x86_64__)
@@ -490,6 +572,8 @@ EFI_STATUS EFIAPI EfiMain(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *ST) {
   serial_dec((uint32_t)map_size);
   serial_puts(" copied=");
   serial_dec(boot->map_size);
+  serial_puts(" compact=");
+  serial_dec(boot->ext_count);
   serial_puts("\r\n");
 
 #if defined(__x86_64__)

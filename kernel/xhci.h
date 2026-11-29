@@ -23,5 +23,10 @@ int xhci_control(unsigned ctl,int port, const uint8_t setup[8], int in, uint8_t 
                  int len, int *actual);
 int xhci_configure_hid(unsigned ctl,int port, uint8_t ep, uint16_t mps, uint8_t interval);
 int xhci_interrupt_in(unsigned ctl,int port, uint8_t ep, uint8_t *buf, int len, int *actual);
+int xhci_configure_bulk(unsigned ctl,int port, uint8_t ein,uint16_t in_mps,uint8_t in_burst,
+                        uint8_t eout,uint16_t out_mps,uint8_t out_burst);
+int xhci_storage_present(unsigned ctl,int port);
+int xhci_bulk_xfer(unsigned ctl,int port,uint8_t ep,uint8_t *buf,int len,int mps,int *actual);
+void xhci_bulk_tog_reset(unsigned ctl,int port);
 
 #endif

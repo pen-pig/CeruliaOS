@@ -1,18 +1,23 @@
 /*
  * pmm.c - 物理页帧分配器（步骤 5a）
  *
- * 位图语义：bit=1 表示"已分配"，bit=0 表示"空闲"。
- * 位图放 .bss（内核启动时随 .bss 一并清零 = 全部空闲）。
+ * A page can be allocated only when admitted by the boot memory policy
+ * and not already allocated. Firmware holes are not counted as allocations.
  */
 #include "pmm.h"
 #include "irqflags.h"
+#include "paging.h"
+#include "mem.h"
 
 #define BITS_PER_WORD   32u
 #define BITMAP_WORDS    ((PMM_POOL_PAGES + BITS_PER_WORD - 1u) / BITS_PER_WORD)
 
 static uint32_t g_bitmap[BITMAP_WORDS];
+static uint32_t g_usable[BITMAP_WORDS];
 static uint32_t g_used;          /* 已分配页数（统计，避免每次遍历位图） */
+static uint32_t g_total, g_scan_end;
 static int      g_ready;
+static int      g_handoff_applied;
 
 /* ---------- 位图原语 ---------- */
 
@@ -28,14 +33,22 @@ static void bit_clear(uint32_t i) {
     g_bitmap[i / BITS_PER_WORD] &= ~(1u << (i % BITS_PER_WORD));
 }
 
+static int allowed(uint32_t i) {
+    return (g_usable[i / BITS_PER_WORD] >> (i % BITS_PER_WORD)) & 1u;
+}
+
+static void allow(uint32_t i, int yes) {
+    uint32_t bit = 1u << (i % BITS_PER_WORD);
+    if (yes) g_usable[i / BITS_PER_WORD] |= bit;
+    else g_usable[i / BITS_PER_WORD] &= ~bit;
+}
+
 static int in_pool(uint32_t phys, uint32_t n) {
     if (phys == 0 || (phys & (PMM_PAGE_SIZE - 1u)) != 0) return 0;
     if (phys < PMM_POOL_START) return 0;
     if (n == 0) return 0;
     /* 上界检查用减法避免 phys + n*PAGE 的溢出 */
-    if (phys > PMM_POOL_END) return 0;
-    if (PMM_POOL_END - phys < n * PMM_PAGE_SIZE) return 0;
-    return 1;
+    return phys < PMM_POOL_END && n <= (PMM_POOL_END - phys) / PMM_PAGE_SIZE;
 }
 
 static uint32_t idx_of(uint32_t phys) {
@@ -45,8 +58,16 @@ static uint32_t idx_of(uint32_t phys) {
 /* ---------- 对外 API ---------- */
 
 void pmm_init(void) {
-    for (uint32_t i = 0; i < BITMAP_WORDS; i++) g_bitmap[i] = 0;
-    g_used = 0;
+    memset(g_bitmap, 0, sizeof(g_bitmap));
+    memset(g_usable, 0, sizeof(g_usable));
+    g_used = g_total = 0;
+    g_scan_end = 0;
+    g_handoff_applied = 0;
+    /* Old BIOS compatibility. Stage2 already checks the legacy minimum. */
+    for (; g_scan_end < idx_of(PMM_LEGACY_END); ++g_scan_end) {
+        allow(g_scan_end, 1);
+        ++g_total;
+    }
     g_ready = 1;
 }
 
@@ -55,7 +76,7 @@ uint32_t pmm_alloc_page(void) {
 }
 
 uint32_t pmm_alloc_pages(uint32_t n) {
-    if (!g_ready || n == 0 || n > PMM_POOL_PAGES) return 0;
+    if (!g_ready || n == 0 || n > g_total) return 0;
 
     /* 「找到连续空位」与「置位占用」之间不能断开：否则两次并发分配会选中
      * 同一段物理页——典型的 double allocation，同一块内存同时给两个所有者，
@@ -63,10 +84,10 @@ uint32_t pmm_alloc_pages(uint32_t n) {
     uint32_t f = irq_save_disable();
     uint32_t res = 0;
 
-    /* 首次适配：找 n 个连续空闲位。位图小（48 字），线性扫描足够。 */
+    /* First fit; never bridge firmware holes in a contiguous allocation. */
     uint32_t run = 0;
-    for (uint32_t i = 0; i < PMM_POOL_PAGES; i++) {
-        if (!bit_get(i)) {
+    for (uint32_t i = 0; i < g_scan_end && n <= g_total - g_used; i++) {
+        if (allowed(i) && !bit_get(i)) {
             run++;
             if (run == n) {
                 uint32_t first = i + 1u - n;
@@ -81,6 +102,113 @@ uint32_t pmm_alloc_pages(uint32_t n) {
     }
     irq_restore(f);
     return res;                         /* 0 = 池耗尽 */
+}
+
+int pmm_alloc_scatter(uint32_t *out, uint32_t n) {
+    if (!g_ready || !out || !n) return -1;
+    uint32_t f = irq_save_disable();
+    if (n > g_total - g_used) { irq_restore(f); return -1; }
+
+    uint32_t count = 0;
+    uint32_t words = (g_scan_end + BITS_PER_WORD - 1u) / BITS_PER_WORD;
+    for (uint32_t w = 0; w < words && count < n; ++w) {
+        uint32_t available = g_usable[w] & ~g_bitmap[w];
+        while (available && count < n) {
+            uint32_t bit = (uint32_t)__builtin_ctz(available);
+            uint32_t mask = 1u << bit;
+            available &= ~mask;
+            g_bitmap[w] |= mask;
+            out[count++] = PMM_POOL_START + (w * BITS_PER_WORD + bit) * PMM_PAGE_SIZE;
+        }
+    }
+    if (count != n) {
+        while (count) bit_clear(idx_of(out[--count]));
+        irq_restore(f);
+        return -1;
+    }
+    g_used += n;
+    irq_restore(f);
+    return 0;
+}
+
+_Static_assert(sizeof(pmm_frames_t) == PMM_PAGE_SIZE, "one frame-list node per page");
+#define FRAMES_PER_NODE (PMM_PAGE_SIZE / sizeof(uint32_t) - 2u)
+
+void pmm_frames_release(pmm_frames_t *head) {
+    while (head) {
+        pmm_frames_t *next = head->next;
+        for (uint32_t i = 0; i < head->count; ++i) pmm_free_page(head->phys[i]);
+        pmm_free_page((uint32_t)head);
+        head = next;
+    }
+}
+
+pmm_frames_t *pmm_frames_alloc(uint32_t pages, const pmm_frames_t *source) {
+    if (!pages || pages > pmm_free_count()) return 0;
+    pmm_frames_t *head = 0;
+    pmm_frames_t **link = &head;
+    int cloning = source != 0;
+    while (pages) {
+        uint32_t count = pages < FRAMES_PER_NODE ? pages : FRAMES_PER_NODE;
+        if (cloning && (!source || source->count != count)) goto fail;
+        pmm_frames_t *node = (pmm_frames_t *)pmm_alloc_page();
+        if (!node) goto fail;
+        node->next = 0;
+        node->count = 0;
+        *link = node;
+        if (pmm_alloc_scatter(node->phys, count) != 0) goto fail;
+        node->count = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            void *page = (void *)node->phys[i];
+            if (source) memcpy(page, (const void *)source->phys[i], PMM_PAGE_SIZE);
+            else memset(page, 0, PMM_PAGE_SIZE);
+        }
+        if (source) source = source->next;
+        pages -= count;
+        link = &node->next;
+    }
+    if (source) goto fail;
+    return head;
+fail:
+    pmm_frames_release(head);
+    return 0;
+}
+
+uint32_t pmm_frames_phys_at(const pmm_frames_t *frames, uint32_t index) {
+    for (; frames; frames = frames->next) {
+        if (index < frames->count) return frames->phys[index];
+        index -= frames->count;
+    }
+    return 0;
+}
+
+static int frame_io(const pmm_frames_t *node, uint32_t off, uint8_t *dst,
+                    const uint8_t *src, uint32_t size) {
+    uint32_t index = off / PMM_PAGE_SIZE;
+    uint32_t skip = off % PMM_PAGE_SIZE;
+    while (node && index >= node->count) {
+        index -= node->count;
+        node = node->next;
+    }
+    while (size && node) {
+        uint32_t n = PMM_PAGE_SIZE - skip;
+        if (n > size) n = size;
+        void *page = (void *)(node->phys[index] + skip);
+        if (dst) { memcpy(dst, page, n); dst += n; }
+        else { memcpy(page, src, n); src += n; }
+        size -= n;
+        skip = 0;
+        if (++index == node->count) { node = node->next; index = 0; }
+    }
+    return size ? -1 : 0;
+}
+
+int pmm_frames_read(const pmm_frames_t *frames, uint32_t offset, void *dst, uint32_t size) {
+    return !dst && size ? -1 : frame_io(frames, offset, dst, 0, size);
+}
+
+int pmm_frames_write(const pmm_frames_t *frames, uint32_t offset, const void *src, uint32_t size) {
+    return !src && size ? -1 : frame_io(frames, offset, 0, src, size);
 }
 
 int pmm_free_page(uint32_t phys) {
@@ -101,7 +229,7 @@ int pmm_free_pages(uint32_t phys, uint32_t n) {
 
     /* 重复释放检测：只要有一位已经是 0（空闲），说明调用方给错了范围 */
     for (uint32_t k = 0; k < n; k++) {
-        if (!bit_get(first + k)) { res = -1; break; }
+        if (!allowed(first + k) || !bit_get(first + k)) { res = -1; break; }
     }
     if (res == 0) {
         for (uint32_t k = 0; k < n; k++) bit_clear(first + k);
@@ -111,9 +239,9 @@ int pmm_free_pages(uint32_t phys, uint32_t n) {
     return res;
 }
 
-uint32_t pmm_total_pages(void) { return PMM_POOL_PAGES; }
+uint32_t pmm_total_pages(void) { return g_total; }
 uint32_t pmm_used_pages(void)  { return g_used; }
-uint32_t pmm_free_count(void) { return PMM_POOL_PAGES - g_used; }
+uint32_t pmm_free_count(void) { return g_total - g_used; }
 
 /* ---------- 自检 ---------- */
 
@@ -147,7 +275,7 @@ int pmm_selftest(pmm_puts_fn out) {
     out("pmm self-test:\n");
     out("  pool 0x"); phex(out, PMM_POOL_START);
     out("-0x");        phex(out, PMM_POOL_END);
-    out(" ("); pdec(out, PMM_POOL_PAGES); out(" pages)\n");
+    out(" ("); pdec(out, g_total); out(" admitted pages)\n");
 
     /* 1) 单页分配/回收：地址必须落在池内且 4KB 对齐 */
     uint32_t a = pmm_alloc_page();
@@ -203,64 +331,133 @@ int pmm_selftest(pmm_puts_fn out) {
     return fail;
 }
 
-/* ---------- U3: UEFI memory map application ---------- */
+/* Firmware handoff page shared by the BIOS and UEFI loaders. */
+#define FW_GFX_MAGIC_ADDR 0x5010u
+#define FW_MAP_HDR        0x5020u
+#define FW_MAP_DATA       0x5100u
+#define FW_MAP_END        0x6000u
+#define FW_E820_MAGIC     0x30323845u
+#define FW_UEFI_MAGIC     0x55454649u
+#define FW_UEFI_COMPLETE  0x324d4d50u  /* PMM2 compact extension */
+#define E820_STRIDE       24u
 
-/* Loader handoff layout (uefi/main.c):
- *   0x5010: uint32 UEFI magic 0x55454649
- *   0x5020: uint32 map_size / +0x04 desc_size / +0x08 desc_version / +0x0C data phys
- *   0x5100: EFI_MEMORY_DESCRIPTOR[] (40 bytes on IA32:
- *           +0 Type, +8 PhysicalStart(u64), +24 NumberOfPages(u64)) */
-#define PMM_UEFI_MAGIC_ADDR 0x5010u
-#define PMM_UEFI_HDR        0x5020u
-#define PMM_UEFI_DATA       0x5100u
-#define PMM_UEFI_END        0x6000u
-#define PMM_UEFI_MAGIC      0x55454649u
-#define PMM_EFI_LOADER_CODE 1u   /* EfiLoaderCode  - OS-owned after EBS */
-#define PMM_EFI_BOOT_DATA   4u   /* EfiBootServicesData - OS-owned after EBS */
-#define PMM_EFI_CONV        7u   /* EfiConventionalMemory = available */
+static uint32_t rd32(uint32_t addr) { return *(const volatile uint32_t *)addr; }
+static uint64_t rd64(uint32_t addr) {
+    return (uint64_t)rd32(addr) | ((uint64_t)rd32(addr + 4) << 32);
+}
+
+static uint64_t end_of(uint64_t start, uint64_t length) {
+    return length > ~(uint64_t)0 - start ? ~(uint64_t)0 : start + length;
+}
+
+static void mark_interval(uint64_t start, uint64_t end, uint32_t low,
+                          uint32_t high, int usable) {
+    if (start >= end || start >= high || end <= low) return;
+    uint32_t first = start > low ? (uint32_t)start : low;
+    uint32_t last  = end < high ? (uint32_t)end : high;
+    const uint32_t mask = PMM_PAGE_SIZE - 1u;
+    if (usable) {
+        first = (first + mask) & ~mask;
+        last &= ~mask;
+    } else {
+        /* An overlapping reserved byte is enough to exclude its whole page. */
+        first &= ~mask;
+        last = (last + mask) & ~mask;
+    }
+    for (uint32_t p = first; p < last; p += PMM_PAGE_SIZE) allow(idx_of(p), usable);
+}
+
+static int start_handoff(void) {
+    if (!g_ready || g_handoff_applied || g_used) return 0;
+    g_handoff_applied = 1;
+    memset(g_usable, 0, sizeof(g_usable));
+    return 1;
+}
+
+static void finish_handoff(void) {
+    g_total = g_scan_end = 0;
+    for (uint32_t i = 0; i < PMM_POOL_PAGES; ++i) {
+        if (!allowed(i)) continue;
+        uint32_t phys = PMM_POOL_START + i * PMM_PAGE_SIZE;
+        if (phys >= PMM_EXT_START &&
+            /* In particular, never reclaim a mapped framebuffer. */
+            (paging_query(phys, 0, 0) == 0 ||
+             paging_map(phys, phys, PAGING_KRN_FLAGS | PTE_RAM_ALIAS) != 0)) {
+            allow(i, 0);
+            continue;
+        }
+        ++g_total;
+        g_scan_end = i + 1;
+    }
+}
+
+int pmm_apply_bios_map(void) {
+    if (rd32(FW_GFX_MAGIC_ADDR) == FW_UEFI_MAGIC ||
+        rd32(FW_MAP_HDR) != FW_E820_MAGIC) return 0;
+    uint32_t count = rd32(FW_MAP_HDR + 4);
+    if (!count || count > (FW_MAP_END - FW_MAP_DATA) / E820_STRIDE ||
+        !start_handoff()) return 0;
+
+    /* Reserved entries must win even if the firmware lists overlaps in
+     * reverse order. Unknown types also exclude their address range. */
+    for (int usable = 1; usable >= 0; --usable) {
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t d = FW_MAP_DATA + i * E820_STRIDE;
+            uint32_t attr = rd32(d + 20);
+            int type_ram = rd32(d + 16) == 1u && (attr & 0x0bu) == 1u;
+            if (type_ram != usable) continue;
+            uint64_t start = rd64(d), end = end_of(start, rd64(d + 8));
+            mark_interval(start, end, PMM_POOL_START, PMM_LEGACY_END, usable);
+            mark_interval(start, end, PMM_EXT_START, PMM_POOL_END, usable);
+        }
+    }
+    finish_handoff();
+    return 1;
+}
 
 int pmm_apply_uefi_map(uint32_t *usable_kb) {
     if (usable_kb) *usable_kb = 0;
-    if (!g_ready) return 0;
-    if (*(volatile uint32_t *)PMM_UEFI_MAGIC_ADDR != PMM_UEFI_MAGIC) return 0;
-    uint32_t map_size  = *(volatile uint32_t *)(PMM_UEFI_HDR + 0x00);
-    uint32_t desc_size = *(volatile uint32_t *)(PMM_UEFI_HDR + 0x04);
-    uint32_t data      = *(volatile uint32_t *)(PMM_UEFI_HDR + 0x0C);
-    if (map_size == 0 || desc_size < 40 || data == 0) return 0;
-    if (data < PMM_UEFI_DATA || data >= PMM_UEFI_END) return 0;
-    if (map_size > PMM_UEFI_END - data) map_size = PMM_UEFI_END - data;
-    uint32_t marked = 0;
-    uint64_t usable_pages = 0;
-    for (uint32_t off = 0; off + desc_size <= map_size; off += desc_size) {
-        volatile uint8_t *d = (volatile uint8_t *)(data + off);
-        uint32_t type  = *(volatile uint32_t *)(d + 0);
-        uint64_t start = *(volatile uint64_t *)(d + 8);
-        uint64_t pages = *(volatile uint64_t *)(d + 24);
-        uint64_t attr  = *(volatile uint64_t *)(d + 32);
-        /* UEFI spec: after ExitBootServices, EfiLoaderCode/Data (1/2) and
-         * EfiBootServicesCode/Data (3/4) belong to the OS and are reusable.
-         * OVMF parks its 14.5MB DXE heap at 0x900000-0x1780000 as type 4,
-         * covering the whole 10-16MB pool - reserving it starved every alloc
-         * (elf/fd selftests died with "out of physical pages"). */
-        if (!(attr & (1ull << 63)) && (type == PMM_EFI_CONV ||
-            (type >= PMM_EFI_LOADER_CODE && type <= PMM_EFI_BOOT_DATA))) {
-            if (usable_pages < 0x40000000ull)
-                usable_pages += pages < 0x40000000ull ? pages : 0x40000000ull;
-            continue;
+    if (rd32(FW_GFX_MAGIC_ADDR) != FW_UEFI_MAGIC || !start_handoff()) return -1;
+    uint32_t size = rd32(FW_MAP_HDR), stride = rd32(FW_MAP_HDR + 4);
+    uint32_t data = rd32(FW_MAP_HDR + 12);
+    if (data != FW_MAP_DATA || stride < 40 || (stride & 7u) ||
+        size < stride || size > FW_MAP_END - FW_MAP_DATA || size % stride) {
+        /* Unlike old BIOS's E801 fallback, a malformed EFI map grants no RAM. */
+        finish_handoff();
+        return -1;
+    }
+    uint32_t ext = rd32(FW_MAP_HDR + 24), count = rd32(FW_MAP_HDR + 28);
+    int extend = rd32(FW_MAP_HDR + 16) == FW_UEFI_COMPLETE &&
+                 ext == data + size && count <= (FW_MAP_END - ext) / 8u;
+    for (uint32_t i = 0; extend && i < count; ++i) {
+        uint32_t s = rd32(ext + 8u*i), e = rd32(ext + 8u*i + 4u) & ~1u;
+        if (s < PMM_EXT_START || e > PMM_POOL_END || s >= e ||
+            ((s | e) & (PMM_PAGE_SIZE - 1u))) extend = 0;
+    }
+    uint64_t total = 0;
+    for (int usable = 1; usable >= 0; --usable) {
+        for (uint32_t off = 0; off < size; off += stride) {
+            uint32_t d = data + off, type = rd32(d);
+            uint64_t start = rd64(d + 8), pages = rd64(d + 24), attr = rd64(d + 32);
+            int reusable = !(attr & ((1ull << 63) | 0x28000ull)) &&
+                           (type == 7 || (type >= 1 && type <= 4));
+            if (reusable != usable) continue;
+            if (usable && total < 0x40000000ull)
+                total += pages < 0x40000000ull ? pages : 0x40000000ull;
+            uint64_t end = pages > (~(uint64_t)0 / PMM_PAGE_SIZE) ? ~(uint64_t)0 :
+                           end_of(start, pages * PMM_PAGE_SIZE);
+            mark_interval(start, end, PMM_POOL_START, PMM_LEGACY_END, usable);
         }
-        if (pages == 0) continue;
-        if (start >= PMM_POOL_END) continue;
-        /* end = start + pages*4096, saturated to avoid 32-bit overflow */
-        uint64_t end = pages >= 0x100000u ? 0x100000000ull : start + pages * 4096u;
-        if (end <= PMM_POOL_START) continue;
-        uint32_t s = (start > PMM_POOL_START) ? start : PMM_POOL_START;
-        uint32_t e = (end < PMM_POOL_END) ? end : PMM_POOL_END;
-        for (uint32_t p = s; p < e; p += 4096u) {
-            uint32_t i = (p - PMM_POOL_START) / 4096u;
-            if (!bit_get(i)) { bit_set(i); marked++; g_used++; }
+        for (uint32_t i = 0; extend && i < count; ++i) {
+            uint32_t s = rd32(ext + 8u*i), e = rd32(ext + 8u*i + 4u);
+            if ((int)(e & 1u) == usable)
+                mark_interval(s, e & ~1u, PMM_EXT_START, PMM_POOL_END, usable);
         }
     }
-    if (usable_kb) *usable_kb = usable_pages >= 0x40000000ull ? 0xffffffffu
-                                                            : (uint32_t)usable_pages * 4u;
-    return (int)marked;
+    if (usable_kb) *usable_kb = extend ? rd32(FW_MAP_HDR + 20) :
+        (total >= 0x40000000ull ? 0xffffffffu : (uint32_t)total * 4u);
+    finish_handoff();
+    uint32_t legacy = 0;
+    for (uint32_t i = 0; i < idx_of(PMM_LEGACY_END); ++i) legacy += allowed(i);
+    return (int)(idx_of(PMM_LEGACY_END) - legacy);
 }

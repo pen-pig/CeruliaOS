@@ -50,7 +50,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm gcc-multilib qemu-system-x86 python3
+            nasm gcc-multilib g++ clang qemu-system-x86 ovmf python3
           gcc --version | head -1
           nasm -v
           qemu-system-x86_64 --version | head -1
@@ -99,11 +99,8 @@ jobs:
           EZOS_CC: gcc
         run: python3 tools/check_stack.py
 
-      # 指令集闸门：Rust / Zig 产物里不许出现 SSE/SSE2。内核只做 fninit
-      # （x87），从不设 CR4.OSFXSR、也不保存 XMM 上下文——那些指令必然
-      # #UD。实测踩过：Zig 的 levenshtein_zig 里一个数组清零被编成
-      # movdqa，rstest 一跑就 panic（vector 06）。Zig 默认 baseline 档
-      # 允许 SSE，必须显式 -mcpu i686。
+      # 保持没有 SSE 的 i686 能启动和运行内置组件；只有查询运行时能力的
+      # 用户程序才可选择 SSE。Zig 默认 baseline 会用 SSE，须设 -mcpu i686。
       - name: CPU feature guard (no SSE in Rust/Zig/QuickJS objects)
         run: python3 tools/check_cpu.py --require-all
 
@@ -130,8 +127,42 @@ jobs:
       - name: Smoke test in QEMU
         run: bash ci/smoke.sh
 
+      - name: Native runtime FPU, VM, IPC, C++ CRT, threads and fragmented ELF
+        env:
+          EZOS_QEMU: qemu-system-x86_64
+          EZOS_NASM: nasm
+          EZOS_CC: gcc
+          EZOS_LD: ld
+        run: python3 tests/test_runtime_fpu.py --log-dir temp/runtime-fpu
+
+      - name: BIOS memory handoff (small RAM and upper cap)
+        env:
+          EZOS_QEMU: qemu-system-x86_64
+        run: python3 tests/test_memory_boot.py
+
+      - name: Native page reservation, decommit and permissions
+        shell: bash
+        env:
+          EZOS_NASM: nasm
+          EZOS_LD: ld
+          EZOS_QEMU: qemu-system-x86_64
+        run: python3 -u tests/test_runtime_pages.py --clang clang --log-dir temp/runtime-pages 2>&1 | tee ci-runtime-pages.log
+
+      - name: USB boot and persistent storage over xHCI
+        shell: bash
+        env:
+          EZOS_QEMU: qemu-system-x86_64
+        run: |
+          for fw in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
+            if [[ -r "$fw" ]]; then export EZOS_OVMF_X64="$fw"; break; fi
+          done
+          test -n "${EZOS_OVMF_X64:-}"
+          python3 tools/make_usb_image.py --require-x64 --check usb-image.bin
+          python3 -u tests/test_xhci_storage.py --image usb-image.bin --logs temp/xhci-storage 2>&1 | tee ci-xhci-storage.log
+          python3 -u tests/test_storage_power.py --bios-image os-image.bin --usb-image usb-image.bin --logs temp/storage-power 2>&1 | tee ci-storage-power.log
+
       - name: Show image sizes
-        run: ls -l os-image.bin disk.img
+        run: ls -l os-image.bin usb-image.bin disk.img
 
       # 普通构建也试打包，否则 Release 问题只能等打 tag 才能发现。
       - name: Assemble release asset
@@ -159,6 +190,92 @@ jobs:
           path: |
             ci-*.log
             serial.log
+            temp/runtime-fpu/*.serial.log
+            temp/runtime-pages/*.serial.log
+            temp/xhci-storage/*.serial.log
+            temp/storage-power/*.serial.log
+          if-no-files-found: ignore
+
+  chromium:
+    name: Chromium port (Skia, V8 platform, desktop)
+    needs: build
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      EZOS_NASM: nasm
+      EZOS_LD: ld
+      EZOS_QEMU: qemu-system-x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install port toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            nasm binutils clang gcc-multilib libc++-18-dev qemu-system-x86 ovmf python3 unzip
+
+      - name: Download system build from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: release-archive
+          path: temp/cerulia-build
+
+      - name: Verify and extract test boot images
+        working-directory: temp/cerulia-build
+        run: |
+          sha256sum -c EZOS-*.zip.sha256
+          unzip -oj EZOS-*.zip dist/os-image.bin dist/usb-image.bin -d "$GITHUB_WORKSPACE"
+
+      # The current port builds native components, not the upstream Chromium browser.
+      - name: Build native Skia skcms and V8 platform components
+        run: |
+          mkdir -p temp/chromium/bin
+          {
+            python3 tools/build_chromium_skcms.py -o temp/chromium/bin/SKCMS.ELF
+            python3 tools/build_v8_page_probe.py -o temp/chromium/bin/V8PAGES.ELF
+            python3 tools/build_v8_page_probe.py --platform -o temp/chromium/bin/V8PLAT.ELF
+          } 2>&1 | tee temp/chromium/build.log
+
+      - name: Test native Skia component in BIOS and UEFI
+        run: |
+          for fw in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
+            if [[ -r "$fw" ]]; then export EZOS_OVMF_X64="$fw"; break; fi
+          done
+          test -n "${EZOS_OVMF_X64:-}"
+          mkdir -p temp/chromium/skcms
+          python3 -u tests/test_chromium_skcms.py --elf temp/chromium/bin/SKCMS.ELF --image os-image.bin --usb-image usb-image.bin --artifacts temp/chromium/skcms 2>&1 | tee temp/chromium/skcms/qemu.log
+
+      - name: Test native V8 page allocator and cooperative platform
+        run: |
+          mkdir -p temp/chromium/v8-pages temp/chromium/v8-platform
+          python3 -u tests/test_runtime_pages.py --v8 --elf temp/chromium/bin/V8PAGES.ELF --log-dir temp/chromium/v8-pages 2>&1 | tee temp/chromium/v8-pages/qemu.log
+          python3 -u tests/test_v8_platform.py --elf temp/chromium/bin/V8PLAT.ELF --log-dir temp/chromium/v8-platform 2>&1 | tee temp/chromium/v8-platform/qemu.log
+
+      - name: Test Chromium desktop shortcut
+        run: |
+          mkdir -p temp/chromium/desktop
+          python3 -u tests/test_chromium_desktop.py --logs temp/chromium/desktop 2>&1 | tee temp/chromium/desktop/qemu.log
+
+      - name: Upload native port components
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-port-components
+          path: temp/chromium/bin/*.ELF
+          if-no-files-found: error
+
+      - name: Preserve Chromium port diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chromium-port-diagnostics
+          path: |
+            temp/chromium/**/*.log
+            temp/chromium/desktop/*.ppm
           if-no-files-found: ignore
 
   release:

@@ -105,7 +105,7 @@ def tls_peer(work):
     return srv
 
 
-def run(work, server, bad, live, launcher, df, luogu):
+def run(work, server, bad, live, launcher, df, luogu, artifacts=None):
     qp, sp = alloc_port(2)
     disk = work / "data.vhd"
     gen_diskimg.gen_exfat(disk)
@@ -337,10 +337,23 @@ def run(work, server, bad, live, launcher, df, luogu):
                 print("PASS live df.qq.com: clicked 进入官网 and rendered the UTF-8 title",flush=True)
             if luogu:
                 title_check("https://luogu.com.cn/","洛谷",work/"luogu-home.ppm",search=True)
+                if artifacts is not None:
+                    artifacts.mkdir(parents=True, exist_ok=True)
+                    screenshot(q, artifacts/"luogu-home-reader.ppm")
+                    # The glyph checks deliberately use reading mode. Save the
+                    # actual default layout separately; titles alone cannot
+                    # certify this site's CSS, scripts or interactive controls.
+                    key(q, "f8")
+                    time.sleep(4)
+                    screenshot(q, artifacts/"luogu-home-normal.ppm")
+                    layout = wait_page(r"browser status=200 bytes=[1-9]\d* nodes=[1-9]")
+                    (artifacts/"luogu-home-layout.txt").write_text(layout, encoding="utf-8")
+                    key(q, "f8")
                 report=title_check("https://www.luogu.com.cn/problem/list","题库",work/"luogu-list.ppm",search=True)
                 click_label(report,"超级",work/"luogu-list.ppm")
                 title_check(None,"玛丽",ROOT/"temp"/"luogu-problem-guest.ppm",search=True,previous=report)
-                print("PASS live Luogu: home, problem list and click into P1000",flush=True)
+                print("PASS live Luogu reader: title, problem list and click into P1000 "
+                      "(not a full homepage or interaction check)",flush=True)
                 report=title_check("https://www.luogu.com.cn/problem/P1001","洛谷",ROOT/"temp"/"luogu-p1001.ppm",search=True)
                 click_label(report,"描述",ROOT/"temp"/"luogu-p1001.ppm",blue=False)
                 print("PASS live Luogu: rendered the P1001 problem statement heading",flush=True)
@@ -357,7 +370,10 @@ if __name__ == "__main__":
     ap.add_argument("--launcher", action="store_true", help="use generated Windows Ninja run flags")
     ap.add_argument("--df", action="store_true", help="also verify the public df.qq.com homepage and main site")
     ap.add_argument("--luogu", action="store_true", help="also verify the public Luogu problem list and statements")
+    ap.add_argument("--artifacts-dir", type=Path, help="save normal and reader Luogu homepage screenshots")
     args = ap.parse_args()
+    if args.artifacts_dir is not None and not args.luogu:
+        ap.error("--artifacts-dir requires --luogu")
     with tempfile.TemporaryDirectory(prefix="cerulia-web-") as tmp, socketserver.ThreadingTCPServer(
             ("127.0.0.1", 0), Peer) as server:
         server.started, server.release = threading.Event(), threading.Event()
@@ -371,7 +387,7 @@ if __name__ == "__main__":
         threads=[threading.Thread(target=s.serve_forever) for s in servers]
         for th in threads: th.start()
         try:
-            run(Path(tmp), server, bad, args.live, args.launcher, args.df, args.luogu)
+            run(Path(tmp), server, bad, args.live, args.launcher, args.df, args.luogu, args.artifacts_dir)
         finally:
             for s in servers: s.shutdown()
             for th in threads: th.join()

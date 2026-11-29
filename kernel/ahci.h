@@ -56,5 +56,6 @@ int ahci_write_sector(uint8_t port, uint32_t lba, const uint8_t *buffer);
 /* 多扇区批量读/写（count*512B 连续缓冲，单条 DMA 命令）：返回 0 成功。 */
 int ahci_read_sectors(uint8_t port, uint32_t lba, uint32_t count, uint8_t *buffer);
 int ahci_write_sectors(uint8_t port, uint32_t lba, uint32_t count, const uint8_t *buffer);
+int ahci_flush(uint8_t port);
 
 #endif

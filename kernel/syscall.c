@@ -14,6 +14,9 @@
 #include "webipc.h"
 #include "isr.h"
 #include "mem.h"
+#include "gdt.h"
+#include "irqflags.h"
+#include "rtc.h"
 
 /* kernel_entry.asm */
 extern void syscall_entry(void);
@@ -58,6 +61,19 @@ static int user_range_ok(uint32_t va, uint32_t len, int writable) {
         if (p == last) break;
     }
     return 1;
+}
+
+static uint32_t private_word_key(const task_t *owner, uint32_t address) {
+    if (address & 3u) return 0;
+    uint32_t key = uservm_wait_word(&owner->vm, address, 1);
+    if (key) return key;
+    /* Never accept supervisor aliases or addresses outside the two image
+     * windows and the legacy stack. Query checks both levels for U/S. */
+    if (!((address >= USER_IMAGE_BASE && address < USER_STACK_TOP) ||
+          (address >= USER_IMAGE_WIDE_BASE && address < USER_IMAGE_WIDE_END))) return 0;
+    uint32_t phys, flags;
+    if (paging_query(address, &phys, &flags) != 0 || !(flags & PTE_US)) return 0;
+    return phys + (address & (PAGE_SIZE - 1u));
 }
 
 /* 系统调用陷入时压好的完整寄存器帧地址，由 syscall_entry 汇编在 call 之前存好
@@ -115,7 +131,122 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         return -1;
     }
 
+    task_t *owner = cur && cur->thread_owner ? cur->thread_owner : cur;
+    if (cur && cur->thread_owner) {
+        /* Workers borrow only memory, not mutable fd/socket state. The
+         * sleep/cancel lifetime proof relies on word waits being their only
+         * blocking syscall. Keep the worker allowlist explicit. */
+        switch (num) {
+        case SYS_RUNTIME_CAPS: case SYS_TLS_SET: case SYS_WAIT_WORD: case SYS_WAKE_WORD:
+        case SYS_ATOMIC_WAIT32: case SYS_ATOMIC_WAKE32: case SYS_MONOTONIC_MS: case SYS_REALTIME_MS:
+        case SYS_GETPID: case SYS_GETTID: case SYS_THREAD_EXIT: case SYS_EXIT: case SYS_VM_ALLOC:
+        case SYS_VM_RESERVE: case SYS_VM_COMMIT: case SYS_VM_TRIM:
+            break;
+        default: return -1;
+        }
+    }
     switch (num) {
+    case SYS_RUNTIME_CAPS:
+        return (int)(fpu_capabilities() | RUNTIME_CAP_ANON_VM | RUNTIME_CAP_SHARED_VM |
+                     RUNTIME_CAP_GS_TLS | RUNTIME_CAP_WAIT_WORD | RUNTIME_CAP_THREADS |
+                     RUNTIME_CAP_ELF_TLS | RUNTIME_CAP_ATOMIC_WAIT | RUNTIME_CAP_WIDE_ELF |
+                     RUNTIME_CAP_SCATTER_ELF | RUNTIME_CAP_THREADED_VM_ALLOC |
+                     RUNTIME_CAP_VM_RESERVATION | RUNTIME_CAP_VM_PAGE_ALLOCATOR |
+                     RUNTIME_CAP_REALTIME_MS);
+    case SYS_THREAD_CREATE:
+        return task_create_thread(a1, a2, a3);
+    case SYS_THREAD_JOIN:
+        if (a3 || (a2 && !user_range_ok(a2, sizeof(uint32_t), 1))) return -1;
+        return task_join_thread((int)a1, (uint32_t *)a2);
+    case SYS_THREAD_EXIT:
+        if (!cur || !cur->thread_owner) return -1;
+        process_exit((int)(a1 & 255u));
+        return -1;
+    case SYS_GETTID:
+        return cur ? (int)cur->pid : 0;
+    case SYS_THREAD_STACK_BYTES:
+        if (!owner || !owner->pd_phys) return -1;
+        return (int)(RUNTIME_THREAD_MIN_STACK +
+                     ((elf_tls_stack_extra(&owner->img.tls) + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u)));
+    case SYS_VM_ALLOC:
+        if (!owner || !owner->is_user || !owner->pd_phys) return -1;
+        /* Add-only, to the shared address space. The UP syscall gate
+         * runs with interrupts off and allocation never sleeps. Existing
+         * stack/TLS/wait pointers are not remapped or invalidated. */
+        return uservm_alloc(&owner->vm, owner->pd_phys, a1, a2);
+    case SYS_VM_RELEASE:
+        if (!cur || !cur->is_user || !cur->pd_phys || task_has_live_threads(cur)) return -1;
+        return uservm_release(&cur->vm, cur->pd_phys, a1);
+    case SYS_VM_PROTECT:
+        if (!cur || !cur->is_user || !cur->pd_phys || task_has_live_threads(cur)) return -1;
+        return uservm_protect(&cur->vm, cur->pd_phys, a1, a2);
+    case SYS_VM_RESERVE:
+        if (!owner || !owner->is_user || !owner->pd_phys) return -1;
+        return uservm_reserve(&owner->vm, owner->pd_phys, a1, a2, a3);
+    case SYS_VM_COMMIT:
+        if (!owner || !owner->is_user || !owner->pd_phys) return -1;
+        return uservm_commit(&owner->vm, owner->pd_phys, a1, a2, a3);
+    case SYS_VM_TRIM:
+        if (!owner || !owner->is_user || !owner->pd_phys) return -1;
+        /* Rolling back an unbacked reservation cannot invalidate another
+         * worker's stack or futex key. Backed pages still require quiescence. */
+        return uservm_trim(&owner->vm, owner->pd_phys, a1, a2, a3,
+                           cur != owner || task_has_live_threads(owner));
+    case SYS_VM_SET_ACCESS:
+        if (!cur || !cur->is_user || !cur->pd_phys || task_has_live_threads(cur)) return -1;
+        return uservm_set_access(&cur->vm, cur->pd_phys, a1, a2, a3);
+    case SYS_VM_PROTECT_RANGE:
+    case SYS_VM_DECOMMIT:
+        if (!cur || !cur->is_user || !cur->pd_phys || task_has_live_threads(cur)) return -1;
+        if (num == SYS_VM_PROTECT_RANGE)
+            return uservm_protect_range(&cur->vm, cur->pd_phys, a1, a2, a3);
+        if (a3) return -1;
+        return uservm_decommit(&cur->vm, cur->pd_phys, a1, a2);
+    case SYS_TLS_SET: {
+        if (!owner || !owner->is_user || !owner->pd_phys || cur->tls_elf ||
+            a2 > RUNTIME_TLS_MAX_BYTES)
+            return -1;
+        if (a2 ? (!a1 || !user_range_ok(a1, a2, 1)) : a1 != 0) return -1;
+        uint32_t irq = irq_save_disable();
+        cur->tls_base = a1;
+        cur->tls_bytes = a2;
+        gdt_set_user_tls(a1, a2, 0);
+        irq_restore(irq);
+        return a2 ? (int)SEL_UTLS : (int)SEL_UDATA;
+    }
+    case SYS_WAIT_WORD:
+    case SYS_WAKE_WORD: {
+        if (!owner || !owner->is_user || !owner->pd_phys) return -1;
+        uint32_t key = uservm_wait_word(&owner->vm, a1, task_has_live_threads(owner));
+        if (!key) return -1;
+        if (num == SYS_WAIT_WORD) return task_wait_word(key, a2, a3);
+        return task_wake_word(key, ~0u) < 0 ? -1 : 0; /* existing ABI */
+    }
+    case SYS_ATOMIC_WAIT32:
+    case SYS_ATOMIC_WAKE32: {
+        if (!owner || !owner->is_user || !owner->pd_phys) return -1;
+        /* No release/protect until all workers exit; an allocation never
+         * changes existing keys. A sleeping leader cannot unmap its own
+         * wait address either. */
+        uint32_t key = private_word_key(owner, a1);
+        if (!key) return -1;
+        return num == SYS_ATOMIC_WAIT32 ? task_wait_word(key, a2, a3) : task_wake_word(key, a2);
+    }
+    case SYS_MONOTONIC_MS: {
+        if (!owner || !owner->is_user || !owner->pd_phys || !user_range_ok(a1, sizeof(uint64_t), 1))
+            return -1;
+        uint64_t now = pit_monotonic_ms();
+        memcpy((void *)a1, &now, sizeof(now));
+        return 0;
+    }
+    case SYS_REALTIME_MS: {
+        if (!owner || !owner->is_user || !owner->pd_phys || !user_range_ok(a1, sizeof(uint64_t), 1))
+            return -1;
+        uint64_t now;
+        if (rtc_epoch_ms(&now) != 0) return -1;
+        memcpy((void *)a1, &now, sizeof(now));
+        return 0;
+    }
     case SYS_WRITE: {
         uint32_t fd = a1;
         const char *buf = (const char *)a2;
@@ -206,7 +337,7 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
     }
     case SYS_GETPID:
         /* libc getpid()：返回当前进程的 pid（用户态后台任务打印 [n] pid 用）。 */
-        return (cur != 0) ? (int)cur->pid : 0;
+        return owner ? (int)owner->pid : 0;
     case SYS_READDIR: {
         /* ebx=路径（用户指针，逐字节校验拷进核内缓冲，同 SYS_OPEN），
          * ecx=用户 user_dirent_t[]（与内核 fs_dir_entry_t 同布局），
@@ -262,6 +393,10 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         return 0;
     }
     case SYS_EXIT:
+        if (cur && cur->thread_owner) {
+            process_exit((int)(a1 & 255u));
+            return -1;
+        }
         if (cur != 0 && cur->is_user) {
             /* 用户进程退出（步骤 6c）：拆地址空间、关 fd、记退出码并让出 CPU。
              * 它不会返回——本任务的 ring3 上下文就此作废。 */

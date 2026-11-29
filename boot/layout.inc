@@ -26,6 +26,13 @@ KERNEL_MAX_SECTORS equ (KERNEL_MAX_BYTES / 512)
 ; stage2 从这里读真实大小；裸 boot.bin（未打补丁）读到 0 时兜底成上限。
 KERNEL_SECTORS_FIELD equ 0x7DFC
 
+; BIOS memory map handoff. UEFI uses the same page with a different magic.
+BIOS_E820_HDR      equ 0x5020
+BIOS_E820_DATA     equ 0x5100
+BIOS_E820_END      equ 0x6000
+BIOS_E820_STRIDE   equ 24
+BIOS_E820_MAGIC    equ 0x30323845   ; "E820"
+
 BOUNCE_SEG        equ 0x7000       ; 低地址 bounce 缓冲段（线性 0x70000）
 BOUNCE_LIN        equ (BOUNCE_SEG * 16)
 STAGE1_STACK      equ 0x7C00       ; 加载阶段栈（向下生长，不碰 0x7C00 的引导扇区）

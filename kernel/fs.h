@@ -12,6 +12,7 @@
 #define FS_H
 
 #include "types.h"
+#include "file_sink.h"
 
 /* 当前挂载的文件系统类型 */
 #define FS_NONE  0
@@ -82,6 +83,10 @@ int fs_format(int fs_type);
 
 /* ---- 以下 API 语义与原 exfat_* 完全一致 ---- */
 int      fs_read_file(const char *name, uint8_t *buffer, uint32_t max_size);
+/* Only exFAT and FAT currently have a sequential sink backend. The caller
+ * serializes the file-size/read snapshot with fs_operation_lock(). */
+int      fs_has_file_sink(void);
+int      fs_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx);
 uint32_t fs_get_file_size(const char *name);
 int      fs_create_file(const char *name, const uint8_t *data, uint32_t size);
 int      fs_delete_file(const char *name);

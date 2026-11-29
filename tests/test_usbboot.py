@@ -83,7 +83,9 @@ def main():
     if not os.path.isfile(USB_IMG):
         print("MISSING usb-image.bin - run ninja first")
         return 2
-    info = make_usb_image.check_image(USB_IMG, require_x64=True)
+    kernel = os.path.join(ROOT, "kernel.bin")
+    info = make_usb_image.check_image(USB_IMG, require_x64=True,
+                                      kernel_source=kernel if os.path.isfile(kernel) else None)
     print("image: %d sectors, ESP @%d (%d sectors), kernel %d sectors"
           % (info['total'], info['esp_lba'], info['esp_sectors'],
              info['kernel_sectors']))

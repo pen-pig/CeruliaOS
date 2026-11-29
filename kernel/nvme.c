@@ -64,6 +64,7 @@
  * 同为 0x01：管理与 NVM 是**两套独立的 opcode 空间**，靠队列区分，不是笔误。 */
 #define OPC_NVM_WRITE    0x01u
 #define OPC_NVM_READ     0x02u
+#define OPC_NVM_FLUSH    0x00u
 
 /* 队列深度（必须是 2 的幂更省事，但不是硬性要求；上限取 CAP.MQES+1） */
 #define NV_ADMIN_DEPTH 16u
@@ -84,7 +85,10 @@ static uint8_t g_iocq[4096] __attribute__((aligned(4096))); /* I/O  CQ: 32*16 */
 static uint8_t g_ident[4096] __attribute__((aligned(4096)));/* Identify 返回 */
 static uint8_t g_data[4096] __attribute__((aligned(4096))); /* 数据 bounce（单页） */
 
-static volatile uint32_t *g_bar;      /* MMIO 基址（虚拟 == 物理） */
+static uint64_t g_bar;               /* Firmware-assigned BAR0, never relocate it. */
+/* CAP.DSTRD is 4 bits: the registers and the first four doorbells span at
+ * most 388 KiB. An unaligned BAR may cross one 2 MiB aperture boundary. */
+static uint32_t g_bar_windows[2];
 static uint32_t g_dstrd;              /* Doorbell 步长因子（CAP[35:32]） */
 static uint32_t g_db_sq1;             /* I/O SQ doorbell 偏移 */
 static uint32_t g_db_cq1;             /* I/O CQ doorbell 偏移 */
@@ -111,9 +115,11 @@ static uint32_t g_io_depth    = NV_IO_DEPTH;
 /* 已认领的 namespace：ns 下标 -> NSID / 容量（扇区数，uint32 截断） */
 static uint32_t g_ns_nsid[NVME_MAX_NS];
 static uint32_t g_ns_sect[NVME_MAX_NS];
+static uint8_t  g_ns_shift[NVME_MAX_NS]; /* native block size, log2(bytes) */
 static uint8_t  g_ns_n;
 
 static int      g_ready;              /* 控制器已 enable 且队列就绪 */
+static int      g_io_fault;           /* Lost completion: don't reuse the DMA page. */
 
 /* ---------- 小工具 ---------- */
 static void n_str(char *b, int *n, int lim, const char *s) {
@@ -139,8 +145,36 @@ static void n_hex(char *b, int *n, int lim, uint32_t v, int digits) {
 }
 
 /* ---------- 寄存器访问 ---------- */
-static inline uint32_t nr(uint32_t off) { return g_bar[off >> 2]; }
-static inline void     nw(uint32_t off, uint32_t v) { g_bar[off >> 2] = v; }
+#define HIGH_WINDOW_MASK (PAGING_MMIO64_SPAN - 1u)
+
+/* Set up only the pages used by registers or doorbells. Low-BAR access is
+ * still direct and works on CPUs without PAE. */
+static int n_map_reg(uint32_t off) {
+    uint64_t addr = g_bar + off;
+    if (g_bar >> 32) {
+        int window = paging_mmio64_init(addr & ~(uint64_t)HIGH_WINDOW_MASK);
+        if (window < 0) return -1;
+        g_bar_windows[(((uint32_t)g_bar & HIGH_WINDOW_MASK) + off) /
+                      PAGING_MMIO64_SPAN] = (uint32_t)window;
+        return 0;
+    }
+    if (addr >> 32 || addr < PAGING_IDENTITY_END) return -1;
+    uint32_t page = (uint32_t)addr & ~(PAGE_SIZE - 1u);
+    return paging_map(page, page, PAGING_MMIO_FLAGS);
+}
+
+static inline uint32_t n_window_offset(uint32_t off) {
+    uint32_t pos = ((uint32_t)g_bar & HIGH_WINDOW_MASK) + off;
+    return g_bar_windows[pos / PAGING_MMIO64_SPAN] + (pos & HIGH_WINDOW_MASK);
+}
+static inline uint32_t nr(uint32_t off) {
+    if (g_bar >> 32) return paging_mmio64_read(n_window_offset(off));
+    return *(volatile uint32_t *)((uint32_t)g_bar + off);
+}
+static inline void nw(uint32_t off, uint32_t v) {
+    if (g_bar >> 32) paging_mmio64_write(n_window_offset(off), v);
+    else *(volatile uint32_t *)((uint32_t)g_bar + off) = v;
+}
 static inline uint64_t nr64(uint32_t off) {
     uint64_t lo = (uint64_t)nr(off);
     uint64_t hi = (uint64_t)nr(off + 4u);
@@ -238,12 +272,8 @@ static uint32_t id_read32(const uint8_t *p, int off) {
     return (uint32_t)id_read64(p, off) & 0xFFFFFFFFu;
 }
 
-/* ---------- 单扇区读写 ---------- */
-static int n_io_sector(uint8_t ns, uint32_t lba, uint8_t *buffer, int write) {
-    if (!g_ready || ns >= NVME_MAX_NS || ns >= g_ns_n) return -1;
-    if (g_ns_sect[ns] == 0u || lba >= g_ns_sect[ns]) return -1;   /* 越界 fail closed */
-    if (write) memcpy(g_data, buffer, 512);
-
+/* Caller holds the block-layer lock through the whole read/modify/write. */
+static int n_io_page(uint8_t ns, uint32_t lba, uint32_t blocks, int write) {
     uint32_t c[16];
     memset(c, 0, sizeof(c));
     c[0] = write ? OPC_NVM_WRITE : OPC_NVM_READ;
@@ -252,7 +282,7 @@ static int n_io_sector(uint8_t ns, uint32_t lba, uint8_t *buffer, int write) {
     c[7] = 0;
     c[10] = lba;                 /* CDW10/11 = SLBA（64 位） */
     c[11] = 0;
-    c[12] = 0u;                  /* CDW12[15:0] = NLB（0 基）-> 1 个块 */
+    c[12] = blocks - 1u;         /* NLB is zero-based. Entire transfer fits PRP1. */
 
     uint16_t cid = n_submit((volatile uint32_t *)g_iosq, g_io_depth,
                             &g_io_sq_tail, g_db_sq1, c);
@@ -260,6 +290,7 @@ static int n_io_sector(uint8_t ns, uint32_t lba, uint8_t *buffer, int write) {
     int r = n_complete((volatile uint32_t *)g_iocq, g_io_depth, &g_io_cq_head,
                        &g_io_cq_phase, g_db_cq1, cid, NV_IO_MS, 0, &status);
     if (r != 0) {
+        if (status == 0xffffffffu) g_io_fault = 1;
         char line[128]; int n = 0; int lim = (int)sizeof(line) - 1;
         n_str(line, &n, lim, "NVME-IO: ");
         n_str(line, &n, lim, write ? "write" : "read");
@@ -273,17 +304,58 @@ static int n_io_sector(uint8_t ns, uint32_t lba, uint8_t *buffer, int write) {
         dmesg_write(line);
         return -1;
     }
-    if (!write) memcpy(buffer, g_data, 512);
     return 0;
 }
 
-int nvme_read_sector(uint8_t ns, uint32_t lba, uint8_t *buffer) {
-    return n_io_sector(ns, lba, buffer, 0);
+static int n_transfer(uint8_t ns, uint32_t lba, uint32_t count,
+                      uint8_t *out, const uint8_t *in) {
+    if (!count) return 0;
+    if (!nvme_ns_present(ns) || g_io_fault || lba >= g_ns_sect[ns] ||
+        count > g_ns_sect[ns] - lba) return -1;
+    uint32_t scale = 1u << (g_ns_shift[ns] - 9u);
+    while (count) {
+        uint32_t native_lba = lba / scale;
+        uint32_t skip = lba % scale;
+        uint32_t take = skip ? scale - skip : 8u;
+        if (take > count) take = count;
+        if (scale == 8u && (skip || take != scale)) {
+            if (n_io_page(ns, native_lba, 1, 0) != 0) return -1;
+            if (in) {
+                memcpy(g_data + skip * 512u, in, take * 512u);
+                if (n_io_page(ns, native_lba, 1, 1) != 0) return -1;
+            }
+        } else {
+            if (in) memcpy(g_data, in, take * 512u);
+            if (n_io_page(ns, native_lba, take / scale, in != 0) != 0) return -1;
+        }
+        if (in) in += take * 512u;
+        else {
+            memcpy(out, g_data + skip * 512u, take * 512u);
+            out += take * 512u;
+        }
+        lba += take;
+        count -= take;
+    }
+    return 0;
 }
 
-int nvme_write_sector(uint8_t ns, uint32_t lba, const uint8_t *buffer) {
-    /* 去掉 const：bounce 只读源缓冲，不写它 */
-    return n_io_sector(ns, lba, (uint8_t *)(unsigned long)buffer, 1);
+int nvme_read_sectors(uint8_t ns, uint32_t lba, uint32_t count, uint8_t *buffer) {
+    return n_transfer(ns, lba, count, buffer, 0);
+}
+
+int nvme_write_sectors(uint8_t ns, uint32_t lba, uint32_t count, const uint8_t *buffer) {
+    return n_transfer(ns, lba, count, 0, buffer);
+}
+
+int nvme_flush(uint8_t ns) {
+    if (!nvme_ns_present(ns) || g_io_fault) return -1;
+    uint32_t cmd[16]={OPC_NVM_FLUSH,g_ns_nsid[ns]};
+    uint16_t cid=n_submit((volatile uint32_t *)g_iosq,g_io_depth,&g_io_sq_tail,g_db_sq1,cmd);
+    uint32_t status;
+    int rc=n_complete((volatile uint32_t *)g_iocq,g_io_depth,&g_io_cq_head,
+                      &g_io_cq_phase,g_db_cq1,cid,NV_IO_MS,0,&status);
+    if (status == 0xffffffffu) g_io_fault=1;
+    return rc;
 }
 
 /* namespace 总逻辑块数（512B）。未上线返回 0（fail closed）。 */
@@ -296,39 +368,33 @@ int nvme_ns_present(uint8_t ns) {
     return (g_ready && ns < g_ns_n && g_ns_sect[ns] > 0u) ? 1 : 0;
 }
 
+uint32_t nvme_ns_lba_size(uint8_t ns) {
+    return nvme_ns_present(ns) ? 1u << g_ns_shift[ns] : 0;
+}
+
 int nvme_ns_count(void) {
     return (int)g_ns_n;
 }
 
 /* ---------- 控制器初始化 ---------- */
 
-/* 找可用的 MMIO BAR。
- * 判据（A2 实测修正）：**64 位 BAR 不等于不可用**——只要高 32 位是 0
- * （即基址落在 4GB 以下），32 位无 PAE 照样能映射；真正要拒绝的是
- * 基址 >= 4GB（32 位分页够不到）。以前按"类型是 64 位就拒绝"写，
- * 会误拒 QEMU 的 NVMe（BAR0 标 64 位但分配在 0xfebf0000）。 */
-static int n_find_bar(const pci_device_t *d, uint32_t *bar_out, int *idx_out) {
-    for (int b = 0; b < 6; b++) {
-        uint32_t v = d->bar[b];
-        if (v == 0u) continue;
-        if ((v & 0x1u) != 0u) continue;                 /* I/O 空间 BAR */
-        uint32_t base = v & 0xFFFFFFF0u;
-        if ((v & 0x6u) == 0x4u) {                       /* 64 位 BAR：占两个槽 */
-            if (b + 1 >= 6) return -1;
-            if (d->bar[b + 1] != 0u) {
-                dmesg_write("NVME: MMIO above 4GB unsupported (32-bit paging)");
-                return -1;
-            }
-            *bar_out = base;
-            *idx_out = b;
-            b++;                                        /* 吃掉高 32 位那个槽 */
-            return 0;
-        }
-        *bar_out = base;
-        *idx_out = b;
-        return 0;
-    }
-    return -1;
+/* Controller properties are in BAR0/BAR1. Other BARs may be for MSI-X
+ * and must not be mistaken for the controller register block. */
+static uint64_t n_register_bar(const pci_device_t *d) {
+    uint32_t low = d->bar[0];
+    if (d->header_type != 0u || (low & 1u)) return 0;
+    uint64_t base = low & 0xfffffff0u;
+    if ((low & 6u) == 4u) base |= (uint64_t)d->bar[1] << 32;
+    else if (low & 6u) return 0;
+    return (base & (PAGE_SIZE - 1u)) ? 0 : base;
+}
+
+static int n_disable(uint32_t limit) {
+    if ((nr(NV_CC) & CC_EN) || (nr(NV_CSTS) & CSTS_RDY)) nw(NV_CC, 0u);
+    uint32_t t0 = g_pit_ticks;
+    while (nr(NV_CSTS) & CSTS_RDY)
+        if ((uint32_t)(g_pit_ticks - t0) >= limit) return -1;
+    return 0;
 }
 
 int nvme_init(void) {
@@ -349,30 +415,20 @@ int nvme_init(void) {
             continue;
         }
 
-        uint32_t bar = 0;
-        int bar_idx = -1;
-        if (n_find_bar(d, &bar, &bar_idx) != 0) {
+        uint64_t bar = n_register_bar(d);
+        if (!bar) {
             dmesg_write("NVME: no usable memory BAR, skip controller");
             continue;
         }
 
-        /* 开 MEM 解码 + 总线主控（寄存器与 DMA 都靠这两个位） */
-        uint32_t cmd = pci_read_dword(d->bus, d->dev, d->func, PCI_REG_COMMAND);
-        cmd |= (uint32_t)(PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
-        pci_write_dword(d->bus, d->dev, d->func, PCI_REG_COMMAND, cmd);
-
-        /* 映射 8KB（寄存器区 0x000-0xFFF + doorbell 区 0x1000 起）。
-         * 按 PAGING_MMIO_FLAGS（PCD/PWT）关缓存——MMIO 寄存器不能用 WB 回写，
-         * 否则真机上写操作可能滞留 cache 不落控制器。 */
-        uint32_t page = bar & ~0xFFFu;
-        for (uint32_t k = 0; k < 2u; k++) {
-            if (paging_map(page + k * 0x1000u, page + k * 0x1000u,
-                           PAGING_MMIO_FLAGS) != 0) {
-                dmesg_write("NVME: paging_map failed, skip controller");
-                return -1;
-            }
+        g_bar = bar;
+        if (n_map_reg(NV_CAP) != 0) {
+            dmesg_write("NVME: BAR0 aperture unavailable, skip controller");
+            g_bar = 0;
+            continue;
         }
-        g_bar = (volatile uint32_t *)(unsigned long)bar;
+        uint16_t cmd = pci_read_word(d->bus, d->dev, d->func, PCI_REG_COMMAND);
+        pci_write_word(d->bus, d->dev, d->func, PCI_REG_COMMAND, cmd | PCI_CMD_MEM_SPACE);
 
         {
             char line[128]; int n = 0; int lim = (int)sizeof(line) - 1;
@@ -381,11 +437,11 @@ int nvme_init(void) {
             n_str(line, &n, lim, ":");
             n_hex(line, &n, lim, (uint32_t)d->device_id, 4);
             n_str(line, &n, lim, " bar=0x");
-            n_hex(line, &n, lim, bar, 8);
-            n_str(line, &n, lim, " (BAR");
-            n_dec(line, &n, lim, (uint32_t)bar_idx);
-            n_str(line, &n, lim, ") progif=0x");
+            if (bar >> 32) n_hex(line, &n, lim, (uint32_t)(bar >> 32), 8);
+            n_hex(line, &n, lim, (uint32_t)bar, 8);
+            n_str(line, &n, lim, " (BAR0) progif=0x");
             n_hex(line, &n, lim, (uint32_t)d->prog_if, 2);
+            if (bar >> 32) n_str(line, &n, lim, " via PAE");
             if (n < lim) line[n] = 0; else line[lim] = 0;
             dmesg_write(line);
         }
@@ -415,30 +471,34 @@ int nvme_init(void) {
             dmesg_write(line);
         }
 
+        if (cap == ~0ull || vers == 0u || vers == 0xffffffffu) {
+            dmesg_write("NVME: BAR0 not responding, skip");
+            goto skip;
+        }
         if (css_nvm == 0u) {
             dmesg_write("NVME: NVM command set unsupported, skip");
-            g_bar = 0;
-            continue;
+            goto skip;
         }
         if (mpsmin != 0u) {
             dmesg_write("NVME: memory page size > 4KB unsupported, skip");
-            g_bar = 0;
-            continue;
+            goto skip;
         }
-        if (g_dstrd > 8u) g_dstrd = 0u;                     /* 不可信上界 */
-
-        /* ---------- 2. 禁用控制器 ---------- */
-        if (nr(NV_CSTS) & CSTS_RDY) {
-            nw(NV_CC, 0u);
-            uint32_t t0 = g_pit_ticks;
-            while ((nr(NV_CSTS) & CSTS_RDY) != 0u) {
-                if ((uint32_t)(g_pit_ticks - t0) >= NV_READY_MS) break;
+        uint32_t stride = 4u << g_dstrd;
+        g_db_sq1 = NV_DB_BASE + 2u * stride;                 /* SQ1TDBL */
+        g_db_cq1 = NV_DB_BASE + 3u * stride;                 /* CQ1HDBL */
+        for (unsigned qdb = 0; qdb < 4u; ++qdb) {
+            if (n_map_reg(NV_DB_BASE + qdb * stride) != 0) {
+                dmesg_write("NVME: doorbell aperture unavailable, skip");
+                goto skip;
             }
         }
-        if (nr(NV_CSTS) & CSTS_RDY) {
+        uint32_t limit = to * 500u;
+        if (limit < NV_READY_MS) limit = NV_READY_MS;
+
+        /* ---------- 2. 禁用控制器 ---------- */
+        if (n_disable(limit) != 0) {
             dmesg_write("NVME: controller did not disable, skip");
-            g_bar = 0;
-            continue;
+            goto skip;
         }
 
         /* ---------- 3. 队列属性与基址 ---------- */
@@ -449,7 +509,9 @@ int nvme_init(void) {
         /* 深度不能超过 CAP.MQES+1（不可信字段，取小者） */
         uint32_t adepth = NV_ADMIN_DEPTH;
         if (mqes < adepth) adepth = mqes;
-        if (adepth < 2u) { dmesg_write("NVME: MQES too small"); g_bar = 0; continue; }
+        if (adepth < 2u) { dmesg_write("NVME: MQES too small"); goto skip; }
+        pci_write_word(d->bus, d->dev, d->func, PCI_REG_COMMAND,
+                       cmd | PCI_CMD_MEM_SPACE | PCI_CMD_BUS_MASTER);
 
         nw(NV_AQA, ((adepth - 1u) << 16) | (adepth - 1u));
         nw64(NV_ASQ, (uint64_t)(unsigned long)g_asq);
@@ -468,21 +530,17 @@ int nvme_init(void) {
         /* ---------- 5. 等 RDY ---------- */
         {
             uint32_t t0 = g_pit_ticks;
-            uint32_t limit = (to > 0u) ? (to * 500u) : 1000u;
-            if (limit < NV_READY_MS) limit = NV_READY_MS;
             while ((nr(NV_CSTS) & CSTS_RDY) == 0u) {
                 if ((uint32_t)(g_pit_ticks - t0) >= limit) break;
             }
         }
         if ((nr(NV_CSTS) & CSTS_RDY) == 0u) {
             dmesg_write("NVME: controller did not become ready, skip");
-            g_bar = 0;
-            continue;
+            goto abort_active;
         }
         if (nr(NV_CSTS) & CSTS_CFS) {
             dmesg_write("NVME: controller fatal status, skip");
-            g_bar = 0;
-            continue;
+            goto abort_active;
         }
         dmesg_write("NVME: controller ready, admin queue up");
 
@@ -494,8 +552,7 @@ int nvme_init(void) {
         if (n_admin(OPC_IDENTIFY, 0u, (uint64_t)(unsigned long)g_ident,
                     1u /* CNS=1 */, 0u, 0) != 0) {
             dmesg_write("NVME: IDENTIFY controller failed, skip");
-            g_bar = 0;
-            continue;
+            goto abort_active;
         }
         uint32_t nn = id_read32(g_ident, 516);   /* Number of Namespaces */
         /* NN 可能是 0xFFFFFFFF（"很多"）这类哨兵值：本驱动最多只认 NVME_MAX_NS
@@ -513,34 +570,31 @@ int nvme_init(void) {
         }
         if (nn == 0u) {
             dmesg_write("NVME: controller reports 0 namespace(s)");
-            break;
+            goto abort_active;
         }
 
         /* ---------- 7. Create I/O CQ + SQ ---------- */
         uint32_t iodepth = NV_IO_DEPTH;
         if (mqes < iodepth) iodepth = mqes;
-        if (iodepth < 2u) { dmesg_write("NVME: MQES too small for I/O queue"); break; }
+        if (iodepth < 2u) { dmesg_write("NVME: MQES too small for I/O queue"); goto abort_active; }
 
         uint32_t cdw10_cq = ((iodepth - 1u) << 16) | 1u;     /* QID=1, QSIZE */
         uint32_t cdw11_cq = 1u;                              /* PC=1, IEN=0 */
         if (n_admin(OPC_CREATE_IO_CQ, 0u,
                     (uint64_t)(unsigned long)g_iocq, cdw10_cq, cdw11_cq, 0) != 0) {
             dmesg_write("NVME: CREATE_IO_CQ failed, skip");
-            break;
+            goto abort_active;
         }
         uint32_t cdw10_sq = ((iodepth - 1u) << 16) | 1u;     /* QID=1, QSIZE */
         uint32_t cdw11_sq = (1u << 16) | 1u;                 /* CQID=1, PC=1 */
         if (n_admin(OPC_CREATE_IO_SQ, 0u,
                     (uint64_t)(unsigned long)g_iosq, cdw10_sq, cdw11_sq, 0) != 0) {
             dmesg_write("NVME: CREATE_IO_SQ failed, skip");
-            break;
+            goto abort_active;
         }
         /* 与上面写进 CREATE_IO_SQ 的 QSIZE 保持一致（此时控制器才认这条队列） */
         g_io_depth = iodepth;
 
-        uint32_t stride = 4u << g_dstrd;
-        g_db_sq1 = NV_DB_BASE + 2u * stride;                 /* SQ1TDBL */
-        g_db_cq1 = NV_DB_BASE + 3u * stride;                 /* CQ1HDBL */
         g_io_sq_tail = 0; g_io_cq_head = 0; g_io_cq_phase = 1;
         g_ready = 1;
 
@@ -553,26 +607,31 @@ int nvme_init(void) {
             }
             uint64_t nsze = id_read64(g_ident, 0);           /* 容量（逻辑块数） */
             if (nsze == 0u) continue;                        /* 未分配 */
-            uint32_t flbas = (uint32_t)(g_ident[26] & 0x0Fu);/* 当前 LBA 格式下标 */
-            uint32_t nlbafl = (uint32_t)g_ident[25] + 1u;    /* LBA 格式个数 */
-            if (flbas >= nlbafl) continue;                   /* 不可信下标 */
+            uint32_t nlbafl = (uint32_t)g_ident[25] + 1u;
+            uint32_t flbas = g_ident[26] & 0x0fu;
+            if (nlbafl > 16u) flbas |= (g_ident[26] & 0x60u) >> 1;
+            if (flbas >= nlbafl) continue;
             uint32_t lbaf = id_read32(g_ident, 128 + (int)flbas * 4);
             uint32_t lbads = (lbaf >> 16) & 0xFFu;           /* log2(逻辑块大小) */
-            if (lbads != 9u) {
+            if ((lbads != 9u && lbads != 12u) || (lbaf & 0xffffu) || (g_ident[29] & 7u)) {
                 char line[128]; int n = 0; int lim = (int)sizeof(line) - 1;
                 n_str(line, &n, lim, "NVME: nsid=");
                 n_dec(line, &n, lim, nsid);
-                n_str(line, &n, lim, " lba size != 512 (lbads=");
+                n_str(line, &n, lim, " unsupported LBA format or metadata (lbads=");
                 n_dec(line, &n, lim, lbads);
                 n_str(line, &n, lim, ") skipped");
                 if (n < lim) line[n] = 0; else line[lim] = 0;
                 dmesg_write(line);
                 continue;
             }
-            /* 块层用 uint32 lba：超过 4G 扇区（2TB）的部分截断，不溢出 */
-            uint32_t sect = (nsze > 0xFFFFFFFFu) ? 0xFFFFFFFFu : (uint32_t)nsze;
+            /* Capacity exposed to the block layer is in 512-byte units.
+             * Round the maximum down to whole native blocks. */
+            uint32_t shift = lbads - 9u;
+            uint32_t max_blocks = 0xffffffffu >> shift;
+            uint32_t sect = ((nsze > max_blocks) ? max_blocks : (uint32_t)nsze) << shift;
             g_ns_nsid[g_ns_n] = nsid;
             g_ns_sect[g_ns_n] = sect;
+            g_ns_shift[g_ns_n] = (uint8_t)lbads;
             {
                 char line[128]; int n = 0; int lim = (int)sizeof(line) - 1;
                 n_str(line, &n, lim, "NVME: ns");
@@ -581,13 +640,31 @@ int nvme_init(void) {
                 n_dec(line, &n, lim, nsid);
                 n_str(line, &n, lim, " sectors=");
                 n_dec64(line, &n, lim, nsze);
-                n_str(line, &n, lim, " lbads=9 ready");
+                n_str(line, &n, lim, " lbads=");
+                n_dec(line, &n, lim, lbads);
+                n_str(line, &n, lim, " ready");
                 if (n < lim) line[n] = 0; else line[lim] = 0;
                 dmesg_write(line);
             }
             g_ns_n++;
         }
-        break;   /* 只初始化第一个控制器 */
+        if (g_ns_n) break; /* Shared DMA buffers: only one active controller. */
+
+abort_active:;
+        /* Never reuse queue memory while a failed device might still DMA. */
+        int stopped = n_disable(limit) == 0;
+        pci_write_word(d->bus, d->dev, d->func, PCI_REG_COMMAND,
+                       cmd & ~PCI_CMD_BUS_MASTER);
+        g_ready = 0;
+        g_bar = 0;
+        if (!stopped) {
+            dmesg_write("NVME: failed controller did not quiesce; no retry on another device");
+            break;
+        }
+        continue;
+skip:
+        pci_write_word(d->bus, d->dev, d->func, PCI_REG_COMMAND, cmd);
+        g_bar = 0;
     }
 
     if (found == 0) {

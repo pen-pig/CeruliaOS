@@ -61,19 +61,10 @@ static int      g_ready;                /* task_init 是否已完成 */
  * {-1}：head 哨兵必须是 -1（0 是合法任务下标，静态零初始化会把
  * shell 误挂进空队列）。所有静态等待队列同理。 */
 static wait_queue_t g_wq_reap = {-1};
+#define WORD_WAIT_TIMED 1u
+#define WORD_WAIT_SIGNALED 2u
 
 extern void switch_to(uint32_t *old_esp, uint32_t new_esp);
-
-/* ---------- 无 libc 小工具（fork 复制地址空间用） ---------- */
-/*
- * 在子进程私有用户页表里设一个 PTE（pt_phys 是子进程页表物理页，identity
- * 映射下可直接当指针用）。flags 直接沿用父进程 PTE 的低 12 位属性位。
- */
-static void child_pt_set(uint32_t pt_phys, uint32_t va, uint32_t phys, uint32_t flags) {
-    uint32_t *pt = (uint32_t *)pt_phys;
-    uint32_t pti = (va >> 12) & 0x3FFu;
-    pt[pti] = (phys & 0xFFFFF000u) | (flags & 0xFFFu) | PTE_P;
-}
 
 /* ---------- 栈初始化 ---------- */
 /*
@@ -109,6 +100,7 @@ static void child_pt_set(uint32_t pt_phys, uint32_t va, uint32_t phys, uint32_t 
  * popfd 序列，本布局必须同步修改——三者是绑定的。
  */
 extern void task_irq_trampoline(void);
+extern void task_fork_trampoline(void);
 
 static void stack_init(task_t *t, void (*fn)(void *), void *arg) {
     uint32_t *sp = (uint32_t *)t->kstack_top;
@@ -149,12 +141,16 @@ void task_init(void) {
         g_tasks[i].cr3 = 0;
         g_tasks[i].is_user = 0;
         g_tasks[i].web = 0;
-        g_tasks[i].x87_saved = 0;
+        g_tasks[i].fpu_saved = 0;
+        g_tasks[i].tls_base = g_tasks[i].tls_bytes = 0;
+        g_tasks[i].tls_elf = 0;
+        g_tasks[i].thread_owner = 0;
+        g_tasks[i].thread_stack = g_tasks[i].word_wait_slot = 0;
+        g_tasks[i].word_wait_flags = 0;
         g_tasks[i].exit_code = 0;
         g_tasks[i].user_stack_phys = 0;
         g_tasks[i].user_stack_pages = 0;
         g_tasks[i].pd_phys = 0;
-        g_tasks[i].pt_phys = 0;
         g_tasks[i].img.nseg = 0;
         g_tasks[i].img.entry = 0;
         g_tasks[i].img.brk = 0;
@@ -208,12 +204,17 @@ int task_create(const char *name, void (*fn)(void *), void *arg) {
     t->cr3        = 0;              /* 内核线程：用内核页目录 */
     t->is_user    = 0;
     t->web        = 0;
-    t->x87_saved  = 0;
+    t->fpu_saved  = 0;
+    memset(&t->vm, 0, sizeof(t->vm));
+    t->tls_base = t->tls_bytes = 0;
+    t->tls_elf = 0;
+    t->thread_owner = 0;
+    t->thread_stack = t->word_wait_slot = 0;
+    t->word_wait_flags = 0;
     t->exit_code  = 0;
     t->user_stack_phys = 0;
     t->user_stack_pages = 0;
     t->pd_phys    = 0;
-    t->pt_phys    = 0;
     t->img.nseg   = 0;
     t->wait_next  = -1;             /* 槽位复用：等待字段必须清——上个任务
                                        的残留链指针会挂出幽灵队列 */
@@ -254,7 +255,7 @@ task_t *task_find(int pid) {
 }
 
 int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
-                        uint32_t pd_phys) {
+                        uint32_t pd_phys, uint32_t tls_tp) {
     if (!g_ready || pd_phys == 0) return -1;
 
     int slot = -1;
@@ -275,13 +276,20 @@ int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
     t->cr3        = pd_phys;
     t->is_user    = 1;
     t->web        = 0;
-    t->x87_saved  = 0;
+    t->fpu_saved  = 0;
+    memset(&t->vm, 0, sizeof(t->vm));
+    t->tls_base = tls_tp;
+    t->tls_bytes = 0;
+    t->tls_elf = tls_tp != 0;
+    t->thread_owner = 0;
+    t->thread_stack = t->word_wait_slot = 0;
+    t->word_wait_flags = 0;
     t->exit_code  = 0;
     t->user_stack_phys = 0;
     t->user_stack_pages = 0;
     t->pd_phys    = pd_phys;
-    t->pt_phys    = 0;
     t->img.nseg   = 0;
+    t->img.tls = (elf_tls_t){0};
     t->wait_next  = -1;             /* 槽位复用：同 task_create */
     t->wake_tick  = 0;
     t->wait_q     = 0;
@@ -301,13 +309,10 @@ int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
      *   esp+ 4  esi
      *   esp+ 8  ebx
      *   esp+12  ebp
-     *   esp+16  trampoline   <- switch_to 的 ret 目标
-     *   esp+20  popa 区（8 个哑元，保持与 irq0 桩一致的出栈序列）
-     *   esp+52  EIP = entry  <- iret 弹出
-     *   esp+56  CS  = 0x1B   <- RPL3，触发特权级切换
-     *   esp+60  EFLAGS=0x202 (IF=1)
-     *   esp+64  ESP = user_esp   <- 只有跨特权级的 iret 才弹这两个
-     *   esp+68  SS  = 0x23
+     *   esp+16  EFLAGS (IF=0), esp+20 trampoline
+     *   esp+24  GS/FS/ES/DS (pop; GS points at TLS for ELF programs)
+     *   esp+40  popa 区（8 个哑元）
+     *   esp+72  EIP, CS, EFLAGS (IF=1), ESP, SS <- iret
      *
      * 落到 ring3 后，用户程序从 entry 开始，栈顶就是 argc/argv（由 exec
      * 预先摆在其用户栈页上）。CR3 由 schedule() 在 switch_to 之前切好，
@@ -320,7 +325,11 @@ int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
     *--sp = 0x1Bu;                  /* CS = 用户代码段 | RPL3 */
     *--sp = entry;                  /* EIP */
     for (int i = 0; i < 8; i++) *--sp = 0u;      /* popa 区 */
-    *--sp = (uint32_t)task_irq_trampoline;
+    *--sp = SEL_UDATA;
+    *--sp = SEL_UDATA;
+    *--sp = SEL_UDATA;
+    *--sp = tls_tp ? SEL_UTLS : SEL_UDATA;
+    *--sp = (uint32_t)task_fork_trampoline;
     *--sp = 0x0002u;                /* EFLAGS for popfd（IF=0，bit1 恒 1） */
     *--sp = 0u;                     /* ebp */
     *--sp = 0u;                     /* ebx */
@@ -328,6 +337,94 @@ int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
     *--sp = 0u;                     /* edi */
     t->esp = (uint32_t)sp;
     return (int)t->pid;
+}
+
+int task_has_live_threads(const task_t *owner) {
+    for (uint32_t i = 0; i < MAX_TASKS; ++i) {
+        const task_t *t = &g_tasks[i];
+        if (t->thread_owner == owner && t->state != TASK_UNUSED && t->state != TASK_ZOMBIE)
+            return 1;
+    }
+    return 0;
+}
+
+int task_create_thread(uint32_t entry, uint32_t stack_base, uint32_t arg) {
+    task_t *owner = task_current();
+    if (!owner || !owner->is_user || !owner->pd_phys || owner->thread_owner || owner->web)
+        return -1;
+    uint32_t irq = irq_save_disable();
+    uint32_t top = uservm_thread_stack_top(&owner->vm, stack_base);
+    uint32_t flags;
+    int tid = -1;
+    if (!top || !entry || paging_query(entry, 0, &flags) != 0 || !(flags & PTE_US))
+        goto out;
+    for (uint32_t i = 0; i < MAX_TASKS; ++i)
+        if (g_tasks[i].thread_owner == owner && g_tasks[i].thread_stack == stack_base)
+            goto out;  /* a stack belongs to one joinable worker at a time */
+
+    uint32_t tls_tp;
+    if (elf_tls_stack_layout(&owner->img.tls, stack_base + RUNTIME_THREAD_MIN_STACK,
+                             &top, &tls_tp) != 0) goto out;
+
+    /* i386 cdecl: ESP+4 aligned to 16, argument immediately above return PC.
+     * The worker's user-mode entry is responsible for THREAD_EXIT. */
+    uint32_t sp = top - 20u;
+    tid = task_create_process("worker", entry, sp, owner->pd_phys, tls_tp);
+    if (tid > 0) {
+        task_t *t = task_find(tid);
+        t->thread_owner = owner;
+        t->thread_stack = stack_base;
+        t->pd_phys = 0;  /* only the owner frees the address space */
+        elf_tls_populate(&owner->img.tls, tls_tp, tls_tp);
+        ((uint32_t *)sp)[0] = 0;
+        ((uint32_t *)sp)[1] = arg;
+    }
+out:
+    irq_restore(irq);
+    return tid;
+}
+
+static void task_clear_user_slot(task_t *t) {
+    t->state = TASK_UNUSED;
+    t->pid = 0;
+    t->is_user = 0;
+    t->cr3 = 0;
+    t->thread_owner = 0;
+    t->thread_stack = 0;
+    t->word_wait_slot = 0;
+    t->word_wait_flags = 0;
+    t->name[0] = '\0';
+}
+
+int task_join_thread(int tid, uint32_t *status) {
+    task_t *owner = task_current();
+    if (!owner || !owner->is_user || owner->thread_owner) return -1;
+    for (;;) {
+        uint32_t irq = irq_save_disable();
+        task_t *t = task_find(tid);
+        if (!t || t->thread_owner != owner) { irq_restore(irq); return -1; }
+        if (t->state == TASK_ZOMBIE) {
+            if (status) *status = (uint32_t)t->exit_code;
+            task_clear_user_slot(t);
+            irq_restore(irq);
+            return tid;
+        }
+        task_sleep(&g_wq_reap, 0);
+        irq_restore(irq);
+    }
+}
+
+static void task_drop_workers(task_t *owner);
+
+static void publish_exit(task_t *me, int code) __attribute__((noreturn));
+static void publish_exit(task_t *me, int code) {
+    asm volatile("cli" ::: "memory");
+    me->exit_code = code;
+    me->state = TASK_ZOMBIE;
+    task_wake_all(&g_wq_reap);
+    if (me->wait_q != 0) task_wake_all(me->wait_q);
+    schedule();
+    for (;;) asm volatile("sti; hlt");
 }
 
 static void process_finish(int code, int commit_files) {
@@ -338,23 +435,24 @@ static void process_finish(int code, int commit_files) {
         task_exit();
         return;
     }
+    /* Worker exit (including a ring-3 fault) is collected by THREAD_JOIN.
+     * It must not unmap any of the owner process's memory or close its fds. */
+    if (me->thread_owner) publish_exit(me, code);
+    /* Stop every worker before removing mappings they might still use. */
+    task_drop_workers(me);
 
     /* 1) 先回内核地址空间——下面要释放的正是当前页目录所在的页 */
     paging_switch_cr3(PAGING_PD_ADDR);
     me->cr3 = 0;
+    uservm_destroy(&me->vm, me->pd_phys);
 
     /* 2) 按账回收（谁分配谁记账，回查页表在这个时刻已经没有意义） */
-    for (uint32_t s = 0; s < me->img.nseg; s++)
-        pmm_free_pages(me->img.seg[s].phys, me->img.seg[s].pages);
-    me->img.nseg = 0;
-
-    for (uint32_t k = 0; k < me->user_stack_pages; k++)
-        pmm_free_page(me->user_stack_phys + k * PMM_PAGE_SIZE);
+    paging_user_destroy(me->pd_phys);
+    me->pd_phys = 0;
+    elf_release(&me->img);
+    if (me->user_stack_pages) pmm_free_pages(me->user_stack_phys, me->user_stack_pages);
     me->user_stack_phys = 0;
     me->user_stack_pages = 0;
-
-    if (me->pt_phys) { pmm_free_page(me->pt_phys); me->pt_phys = 0; }
-    if (me->pd_phys) { pmm_free_page(me->pd_phys); me->pd_phys = 0; }
 
     /* 3) 正常退出提交缓冲；异常退出不能提交可能只写了一半的文件。 */
     for (uint32_t f = 3; f < MAX_OPEN_FDS; f++) {
@@ -365,16 +463,7 @@ static void process_finish(int code, int commit_files) {
 
     /* 4) 关句柄可能睡眠。直到清理完成才发布退出状态，防止 waitpid
      * 抢先回收还在使用的槽位/内核栈。发布与切换期间不能被抢占。 */
-    asm volatile("cli" ::: "memory");
-    me->exit_code = code;
-    me->state = TASK_ZOMBIE;
-    task_wake_all(&g_wq_reap);
-    if (me->wait_q != 0) task_wake_all(me->wait_q);
-
-    /* 让出 CPU。本帧永不返回——槽位由 task_wait_pid 回收。
-     * 兜底停车同样 sti;hlt（理由同 task_exit：别关死中断）。 */
-    schedule();
-    for (;;) asm volatile("sti; hlt");
+    publish_exit(me, code);
 }
 
 void process_exit(int code) { process_finish(code, 1); }
@@ -386,14 +475,10 @@ int task_wait_pid_opt(int pid, int options) {
     for (;;) {
         uint32_t flags = irq_save_disable();
         task_t *t = task_find(pid);
-        if (t == 0) { irq_restore(flags); return -1; }
+        if (t == 0 || t->thread_owner) { irq_restore(flags); return -1; }
         if (t->state == TASK_ZOMBIE) {
             int code = t->exit_code;
-            t->state = TASK_UNUSED;
-            t->pid = 0;
-            t->is_user = 0;
-            t->cr3 = 0;
-            t->name[0] = '\0';
+            task_clear_user_slot(t);
             irq_restore(flags);
             return code;
         }
@@ -428,12 +513,8 @@ int task_wait_pid(int pid) {
  *    进程从同一 int 0x80 返回时完全一致——于是父子"同时"从 fork 调用点之后继续，
  *    子进程 eax=0，父进程 eax=子 pid（由 syscall_handler 的返回值给出）。
  *
- * 2) 地址空间逐页深拷贝：新建页目录 + 用户区页表，内核区 PDE 与父/内核共享
- *    （同一批内核页表）。父进程的 ELF 各段、用户栈在 4-8MB 区间，逐页分配新
- *    物理页并 memcpy，按"谁分配谁记账"记到子进程 img/user_stack 上——这样
- *    process_exit 的既有回收路径（连续块 pmm_free_pages）原样可用，无需改。
- *    复制中途任何一步失败都按自己记的账对称回滚（已分配的子进程页/页表/页目录
- *    全部归还），绝不回查页表。
+ * 2) ELF 和栈通过物理直映别名深拷贝，在新建的页目录中按需映射。
+ *    子进程的内核 PDE 从原始内核目录复制，绝不继承父进程私有页表。
  *
  * 3) 全程 task_lock()：关中断 + 禁调度，建子进程期间不被抢占（共享 g_tasks 与
  *    页表）。fd 复制的 pipe 引用计数递增也依赖这个 cli 窗口。
@@ -441,7 +522,8 @@ int task_wait_pid(int pid) {
 int task_fork(void *syscall_frame) {
     if (!g_ready || syscall_frame == 0) return -1;
     task_t *parent = &g_tasks[g_current];
-    if (!parent->is_user || parent->cr3 == 0) return -1;   /* 只有用户进程能 fork */
+    if (!parent->is_user || parent->cr3 == 0 || parent->thread_owner ||
+        task_has_live_threads(parent)) return -1;
 
     uint32_t *fr = (uint32_t *)syscall_frame;
 
@@ -455,53 +537,15 @@ int task_fork(void *syscall_frame) {
     if (slot < 0) { task_unlock(); return -1; }
 
     /* 1) 子进程页目录 + 用户区页表 */
-    uint32_t pd_phys = pmm_alloc_page();
-    uint32_t pt_phys = pmm_alloc_page();
-    if (pd_phys == 0 || pt_phys == 0) {
-        if (pd_phys) pmm_free_page(pd_phys);
-        if (pt_phys) pmm_free_page(pt_phys);
+    uint32_t pd_phys = paging_user_create();
+    if (!pd_phys) {
         task_unlock();
         return -1;
     }
-    {
-        uint32_t *cpd = (uint32_t *)pd_phys;
-        uint32_t *ppd = (uint32_t *)parent->cr3;
-        for (uint32_t i = 0; i < 1024u; i++) {
-            if (i == 1u) continue;
-            cpd[i] = ppd[i];                          /* 内核区 PDE 共享 */
-        }
-        cpd[1] = pt_phys | PTE_P | PTE_RW | PTE_US;
-        uint32_t *cpt = (uint32_t *)pt_phys;
-        for (uint32_t i = 0; i < 1024u; i++) cpt[i] = 0;
-    }
 
-    /* 2) 复制 ELF 各段（连续块分配，逐页拷贝 + 记子进程 PTE） */
-    uint32_t child_seg[ELF_MAX_SEG];
-    for (uint32_t s = 0; s < ELF_MAX_SEG; s++) child_seg[s] = 0;
-    uint32_t nseg = parent->img.nseg;
-    int fail = 0;
-    for (uint32_t s = 0; s < nseg; s++) {
-        uint32_t pages = parent->img.seg[s].pages;
-        uint32_t cphys = pmm_alloc_pages(pages);
-        if (cphys == 0) { fail = 1; break; }
-        child_seg[s] = cphys;
-        uint32_t va = parent->img.seg[s].va;
-        for (uint32_t k = 0; k < pages; k++) {
-            uint32_t p = va + k * PMM_PAGE_SIZE;
-            uint32_t phys = 0, flags = 0;
-            if (paging_query(p, &phys, &flags) != 0) {       /* 父页必在，失败即异常 */
-                pmm_free_pages(cphys, pages);
-                child_seg[s] = 0;
-                fail = 1;
-                break;
-            }
-            /* 源：父进程虚拟地址（当前 CR3=父，可直接读）；
-             * 目的：子进程新物理页（identity 映射，可直接写） */
-            memcpy((void *)(cphys + k * PMM_PAGE_SIZE), (const void *)p, PMM_PAGE_SIZE);
-            child_pt_set(pt_phys, p, cphys + k * PMM_PAGE_SIZE, flags);
-        }
-        if (fail) break;
-    }
+    /* 2) ELF 段和 TLS 模板复制，数据帧不要求连续。 */
+    elf_image_t child_img;
+    int fail = elf_clone(&parent->img, pd_phys, &child_img) != 0;
 
     /* 3) 复制用户栈（连续块） */
     uint32_t child_stack = 0;
@@ -512,35 +556,31 @@ int task_fork(void *syscall_frame) {
             fail = 1;
         } else {
             uint32_t sva = USER_STACK_TOP - pages * PMM_PAGE_SIZE;
+            memcpy((void *)child_stack, (const void *)parent->user_stack_phys, pages * PAGE_SIZE);
             for (uint32_t k = 0; k < pages; k++) {
-                uint32_t p = sva + k * PMM_PAGE_SIZE;
-                uint32_t phys = 0, flags = 0;
-                if (paging_query(p, &phys, &flags) != 0) {
-                    pmm_free_pages(child_stack, pages);
-                    child_stack = 0;
+                if (paging_user_map(pd_phys, sva + k * PAGE_SIZE,
+                                    child_stack + k * PAGE_SIZE, PTE_RW) != 0) {
                     fail = 1;
                     break;
                 }
-                memcpy((void *)(child_stack + k * PMM_PAGE_SIZE),
-                         (const void *)p, PMM_PAGE_SIZE);
-                child_pt_set(pt_phys, p, child_stack + k * PMM_PAGE_SIZE, flags);
             }
         }
     }
 
+    task_t *c = &g_tasks[slot];
+    memset(&c->vm, 0, sizeof(c->vm));
+    if (!fail && uservm_clone(&parent->vm, &c->vm, pd_phys) != 0) fail = 1;
+
     /* 失败：按自己记的账对称回滚，绝不回查页表 */
     if (fail) {
-        for (uint32_t s = 0; s < nseg; s++)
-            if (child_seg[s]) pmm_free_pages(child_seg[s], parent->img.seg[s].pages);
+        paging_user_destroy(pd_phys);
+        elf_release(&child_img);
         if (child_stack) pmm_free_pages(child_stack, parent->user_stack_pages);
-        pmm_free_page(pt_phys);
-        pmm_free_page(pd_phys);
         task_unlock();
         return -1;
     }
 
     /* 4) 登记子任务，复制 fd 表（pipe 递增引用计数在 fd_table_dup 内完成） */
-    task_t *c = &g_tasks[slot];
     c->kstack     = ks_base(slot);
     c->kstack_top = c->kstack + TASK_KSIZE;
     stackchk_arm(c->kstack, TASK_KSIZE);   /* 守卫：见 stackchk.h */
@@ -552,15 +592,21 @@ int task_fork(void *syscall_frame) {
     c->cr3        = pd_phys;
     c->is_user    = 1;
     c->web        = 0;
-    c->x87_saved  = 0;
+    c->tls_base   = parent->tls_base;
+    c->tls_bytes  = parent->tls_bytes;
+    c->tls_elf    = parent->tls_elf;
+    c->thread_owner = 0;
+    c->thread_stack = c->word_wait_slot = 0;
+    c->word_wait_flags = 0;
+    /* The parent's live registers are not necessarily in parent->fpu:
+     * fork returns with identical floating-point state in both tasks. */
+    c->fpu_saved  = fpu_available();
+    if (c->fpu_saved) fpu_save(&c->fpu);
     c->exit_code  = 0;
     c->user_stack_phys   = child_stack;
     c->user_stack_pages  = parent->user_stack_pages;
     c->pd_phys    = pd_phys;
-    c->pt_phys    = pt_phys;
-    c->img        = parent->img;                 /* 段布局/虚拟地址/页数一致 */
-    for (uint32_t s = 0; s < nseg; s++)
-        c->img.seg[s].phys = child_seg[s];        /* 物理页换成子进程自己的 */
+    c->img        = child_img;
     c->wait_next  = -1;
     c->wake_tick  = 0;
     c->wait_q     = 0;
@@ -592,7 +638,11 @@ int task_fork(void *syscall_frame) {
         *--sp = fr[6];                   /* ebp  （+24） */
         *--sp = fr[5];                   /* esi  （+20） */
         *--sp = fr[4];                   /* edi  （+16） */
-        *--sp = (uint32_t)task_irq_trampoline;   /* switch_to ret 目标 */
+        *--sp = fr[15] & 0xffffu;       /* DS */
+        *--sp = fr[14] & 0xffffu;       /* ES */
+        *--sp = fr[13] & 0xffffu;       /* FS */
+        *--sp = fr[12] & 0xffffu;       /* GS, including native TLS */
+        *--sp = (uint32_t)task_fork_trampoline;
         *--sp = 0x0002u;                /* popfd 用 EFLAGS（IF=0） */
         *--sp = 0u;                     /* ebp  */
         *--sp = 0u;                     /* ebx  */
@@ -663,7 +713,8 @@ void task_timer_tick(void) {
     uint32_t now = g_pit_ticks;
     for (uint32_t i = 0; i < MAX_TASKS; i++) {
         task_t *t = &g_tasks[i];
-        if (t->state != TASK_BLOCKED || t->wake_tick == 0) continue;
+        if (t->state != TASK_BLOCKED ||
+            (!t->wake_tick && !(t->word_wait_flags & WORD_WAIT_TIMED))) continue;
         if ((int32_t)(now - t->wake_tick) < 0) continue;   /* 未到期 */
         if (t->wait_q != 0) wq_remove(t->wait_q, (int)i);
         t->wake_tick = 0;
@@ -705,7 +756,7 @@ void task_wake_all(wait_queue_t *wq) {
     wq->head = -1;
 }
 
-void task_sleep(wait_queue_t *wq, uint32_t timeout_ms) {
+static void task_sleep_impl(wait_queue_t *wq, uint32_t timeout_ms, int keep_irq_off) {
     if (!g_ready || wq == 0) return;
     if (g_lock_depth != 0) return;     /* 临界区内不许睡：schedule 也不切 */
 
@@ -714,6 +765,8 @@ void task_sleep(wait_queue_t *wq, uint32_t timeout_ms) {
 
     asm volatile("cli");
     t->wake_tick = timeout_ms ? (g_pit_ticks + timeout_ms) : 0;
+    if (timeout_ms && !t->wake_tick && !(t->word_wait_flags & WORD_WAIT_TIMED))
+        t->wake_tick = 1; /* legacy queues use zero as the deadline sentinel */
     t->state = TASK_BLOCKED;
     wq_push(wq, me);
     schedule();                        /* 全程 IF=0：路径不可分割 */
@@ -728,7 +781,8 @@ void task_sleep(wait_queue_t *wq, uint32_t timeout_ms) {
         /* b)：保持登记，开中断停机。从 hlt 醒来即某个唤醒源已跑完：
          * 可能是真唤醒、超时、或无关中断（假唤醒——调用方循环重查条件）。
          * 无论哪种，这里归一化状态后返回，由调用方判定下一步。 */
-        asm volatile("sti; hlt");
+        if (keep_irq_off) asm volatile("sti; hlt; cli" ::: "memory");
+        else asm volatile("sti; hlt");
         if (t->wait_q == wq) wq_remove(wq, me);
         t->wake_tick = 0;
         t->state = TASK_RUNNING;       /* 此刻 CPU 就在它手里，如实登记 */
@@ -737,12 +791,98 @@ void task_sleep(wait_queue_t *wq, uint32_t timeout_ms) {
     t->wake_tick = 0;                  /* a)：清残留 deadline 即可 */
 }
 
+void task_sleep(wait_queue_t *wq, uint32_t timeout_ms) {
+    task_sleep_impl(wq, timeout_ms, 0);
+}
+
 void task_yield(void) {
     if (!g_ready) return;
     /* 强制让出：不清零时间片的话，schedule() 会因为"片还没用完"直接返回，
      * yield 就成了空操作——忙等让位的循环会变成死锁。 */
     g_tasks[g_current].ticks = 0;
     schedule();
+}
+
+/* Wait queues remain live while woken tasks are waiting to be scheduled.
+ * A sleeping process still owns a mapping reference, pinning its key. */
+static struct {
+    uint32_t key, refs;
+    wait_queue_t queue;
+} g_word_wait[MAX_TASKS];
+
+static void task_drop_workers(task_t *owner) {
+    uint32_t irq = irq_save_disable();
+    for (uint32_t i = 0; i < MAX_TASKS; ++i) {
+        task_t *t = &g_tasks[i];
+        if (t->thread_owner != owner) continue;
+        /* The worker ABI permits only word waits to sleep; a canceled worker
+         * never resumes that syscall, so release its queue entry/key here. */
+        if (t->wait_q) wq_remove(t->wait_q, (int)i);
+        if (t->word_wait_slot) --g_word_wait[t->word_wait_slot - 1].refs;
+        task_clear_user_slot(t);
+    }
+    irq_restore(irq);
+}
+
+int task_wait_word(uint32_t key, uint32_t expected, uint32_t timeout_ms) {
+    if (!g_ready || g_lock_depth || !key || (key & 3u) || timeout_ms > 0x7fffffffu) return -1;
+    uint32_t irq = irq_save_disable();
+    if (*(const volatile uint32_t *)key != expected) {
+        irq_restore(irq);
+        return 1;
+    }
+    int slot = -1, free_slot = -1;
+    for (int i = 0; i < MAX_TASKS; ++i) {
+        if (g_word_wait[i].refs && g_word_wait[i].key == key) { slot = i; break; }
+        if (!g_word_wait[i].refs) free_slot = i;
+    }
+    if (slot < 0) {
+        slot = free_slot;
+        if (slot < 0) { irq_restore(irq); return -1; }
+        g_word_wait[slot].key = key;
+        g_word_wait[slot].queue.head = -1;
+    }
+    ++g_word_wait[slot].refs;
+    task_t *me = task_current();
+    me->word_wait_slot = (uint32_t)slot + 1u;
+    me->word_wait_flags = timeout_ms ? WORD_WAIT_TIMED : 0;
+    uint32_t deadline = g_pit_ticks + timeout_ms;
+    int result = 0;
+    while (!(me->word_wait_flags & WORD_WAIT_SIGNALED)) {
+        int32_t remaining = (int32_t)(deadline - g_pit_ticks);
+        if (timeout_ms && remaining <= 0) { result = 2; break; }
+        /* A spurious idle IRQ must not leave an interruptible dequeue /
+         * requeue gap. Only an explicit wake of this task ends the wait. */
+        task_sleep_impl(&g_word_wait[slot].queue, timeout_ms ? (uint32_t)remaining : 0, 1);
+    }
+    --g_word_wait[slot].refs;
+    me->word_wait_slot = 0;
+    me->word_wait_flags = 0;
+    irq_restore(irq);
+    return result;
+}
+
+int task_wake_word(uint32_t key, uint32_t limit) {
+    if (!key || (key & 3u) || !limit) return -1;
+    uint32_t irq = irq_save_disable();
+    uint32_t count = 0;
+    for (int i = 0; i < MAX_TASKS; ++i) {
+        if (!g_word_wait[i].refs || g_word_wait[i].key != key) continue;
+        wait_queue_t *q = &g_word_wait[i].queue;
+        while (q->head != -1 && count < limit) {
+            int idx = q->head;
+            task_t *t = &g_tasks[idx];
+            wq_remove(q, idx);
+            if (t->state != TASK_BLOCKED) continue;
+            t->word_wait_flags |= WORD_WAIT_SIGNALED;
+            t->wake_tick = 0;
+            t->state = TASK_READY;
+            ++count;
+        }
+        break;
+    }
+    irq_restore(irq);
+    return (int)count;
 }
 
 /* ---------- 调度 ---------- */
@@ -811,6 +951,8 @@ void schedule(void) {
 
     /* 内核栈同时充当该任务的 ring3 陷入栈 */
     if (n->kstack_top) tss_set_kernel_stack(n->kstack_top);
+    /* Incoming IRQ/syscall or fork frames reload GS after this update. */
+    gdt_set_user_tls(n->tls_base, n->tls_bytes, n->tls_elf);
 
     /* 地址空间切换（步骤 6c）：用户进程带自己的页目录，内核任务用内核的。
      * 必须在 switch_to 之前——新任务可能首次出场，它的 iret 就要用新页目录
@@ -820,12 +962,12 @@ void schedule(void) {
     uint32_t cr3_new = n->cr3 ? n->cr3 : PAGING_PD_ADDR;
     if (cr3_new != cr3_cur) paging_switch_cr3(cr3_new);
 
-    /* Interrupt-driven preemption can arrive mid x87 expression. The JS
-     * renderer (and any other task) must not inherit another task's regs. */
+    /* Interrupt-driven preemption can arrive with live x87/XMM registers.
+     * Never expose a previous task's registers to a new/reused slot. */
     if (fpu_available()) {
-        asm volatile("fnsave %0" : "=m"(cur->x87));
-        cur->x87_saved=1;
-        if(n->x87_saved)asm volatile("frstor %0"::"m"(n->x87));
+        fpu_save(&cur->fpu);
+        cur->fpu_saved = 1;
+        fpu_restore(n->fpu_saved ? &n->fpu : 0);
     }
     switch_to(&g_tasks[old_idx].esp, n->esp);
 

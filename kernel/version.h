@@ -13,6 +13,6 @@
 #ifndef EZOS_VERSION_H
 #define EZOS_VERSION_H
 
-#define EZOS_VERSION "0.0.1"
+#define EZOS_VERSION "0.0.2"
 
 #endif /* EZOS_VERSION_H */

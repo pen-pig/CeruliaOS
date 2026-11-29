@@ -2,6 +2,7 @@
 #define EXFAT_H
 
 #include "types.h"
+#include "file_sink.h"
 
 typedef struct {
     uint8_t  jump[3];
@@ -29,6 +30,7 @@ int exfat_format(uint32_t part_start);
 const exfat_info_t *exfat_get_info(void);
 int exfat_list_root(void);
 int exfat_read_file(const char *name, uint8_t *buffer, uint32_t max_size);
+int exfat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx);
 uint32_t exfat_get_file_size(const char *name);
 uint32_t exfat_count_used_clusters(void);
 uint32_t exfat_get_file_clusters(const char *name);

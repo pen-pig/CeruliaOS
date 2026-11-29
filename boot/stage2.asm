@@ -103,6 +103,7 @@ start:
     xor ax, ax
     mov es, ax
     mov dword [es:0x5010], 0    ; invalidate a stale UEFI handoff after a warm boot
+    call read_e820
     mov ax, [es:KERNEL_SECTORS_FIELD]
     test ax, ax
     jz .use_max
@@ -176,6 +177,48 @@ start:
     ; 必须 dword：32 位远跳（0x66 EA）。写 `jmp CODE_SEG:pm32` 会按 16 位
     ; 编码，偏移被截成 0x010A —— 跳进 IVT 里去。
     jmp dword CODE_SEG:pm32
+
+; Publish only a complete SMAP walk. A carry from old firmware cannot
+; distinguish end from error; only a successful EBX=0 enables high RAM.
+read_e820:
+    pushad
+    mov dword [es:BIOS_E820_HDR], 0
+    mov dword [es:BIOS_E820_HDR+4], 0
+    xor ebx, ebx
+    mov di, BIOS_E820_DATA
+.next:
+    cmp di, BIOS_E820_END - BIOS_E820_STRIDE
+    ja .done
+    mov dword [es:di+20], 1      ; default for firmware returning a 20-byte record
+    mov eax, 0xe820
+    mov edx, 0x534d4150          ; "SMAP"
+    mov ecx, BIOS_E820_STRIDE
+    push ds
+    push es
+    push di
+    int 0x15
+    pop di
+    pop es
+    pop ds
+    jc .done
+    cmp eax, 0x534d4150
+    jne .done
+    cmp ecx, 20
+    je .legacy
+    cmp ecx, BIOS_E820_STRIDE
+    jne .done
+    jmp .accept
+.legacy:
+    mov dword [es:di+20], 1
+.accept:
+    add di, BIOS_E820_STRIDE
+    inc dword [es:BIOS_E820_HDR+4]
+    test ebx, ebx
+    jnz .next
+    mov dword [es:BIOS_E820_HDR], BIOS_E820_MAGIC
+.done:
+    popad
+    ret
 
 ; ------------------------------------------------------------------
 ; copy_to_high：进保护模式把 bounce 缓冲里的一批搬到 [dst_ptr]，再退回实模式。

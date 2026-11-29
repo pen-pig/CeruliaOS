@@ -7,7 +7,7 @@
  *   - 浮动总线检测：状态口读回 0xFF 说明驱动器不存在，快速失败，
  *     避免对空插槽做长时间轮询超时；
  *   - 命令完成后逐位检查 BSY/DRQ/ERR/DF，任何异常立即返回错误；
- *   - 写命令在数据阶段结束后额外等待 BSY 清除（flush）。
+ *   - 写命令的数据阶段结束后等待 BSY 清除；设备缓存另用 FLUSH CACHE。
  */
 #include "ata.h"
 #include "ahci.h"
@@ -228,6 +228,32 @@ uint32_t ata_capacity(uint8_t drive) {
     return n;
 }
 
+uint32_t ata_logical_sector_size(uint8_t drive) {
+    if (drive >= BLK_MAX_DRIVE) return 0;
+    if (drive >= NVME_DRIVE_BASE) return nvme_ns_lba_size(drive - NVME_DRIVE_BASE);
+    return 512u;
+}
+
+static uint32_t ata_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+int ata_mbr_extent(uint8_t drive, const uint8_t entry[16],
+                   uint32_t *start, uint32_t *count) {
+    /* Do not probe an extended partition, protective GPT or EFI system partition. */
+    uint8_t type = entry[4];
+    if (!type || type == 0x05 || type == 0x0f || type == 0x85 ||
+        type == 0xee || type == 0xef) return 0;
+    uint32_t scale = ata_logical_sector_size(drive) / 512u;
+    uint64_t s = (uint64_t)ata_le32(entry + 8) * scale;
+    uint64_t n = (uint64_t)ata_le32(entry + 12) * scale;
+    if (!s || !n || s + n > ata_capacity(drive)) return 0;
+    *start = (uint32_t)s;
+    *count = (uint32_t)n;
+    return 1;
+}
+
 /* 发一条 48 位 LBA 的 PIO 命令（READ SECTORS EXT 0x24 / WRITE EXT 0x34）。
  *
  * 为什么需要：ata_capacity() 在设备支持 LBA48 时读的是字 100-103（64 位
@@ -267,6 +293,8 @@ static void ata_cmd_lba48(uint16_t base, uint8_t drive, uint32_t lba,
  * 关中断互斥会把调度器锁死。 */
 volatile int g_blk_busy = 0;
 static wait_queue_t g_blk_wq = { -1 };
+static uint32_t dirty_drives; /* guarded by blk_lock */
+_Static_assert(BLK_MAX_DRIVE<=32,"dirty drive mask");
 
 static void blk_lock(void) {
     for (;;) {
@@ -355,7 +383,7 @@ static int pata_write_multi(uint8_t drive, uint32_t lba, uint32_t count,
                 outw(base, data);
             }
         }
-        /* 数据写完后等待驱动器真正落盘（BSY 清除） */
+        /* Command complete is not a volatile write-cache flush. */
         if (ata_wait_idle(base) != 0) return -1;
         lba += n;
         buffer += n * 512;
@@ -393,21 +421,17 @@ static void bc_fill(uint8_t drive, uint32_t lba, const uint8_t *buf) {
     for (int j = 0; j < 512; j++) bc_tab[v].data[j] = buf[j];
 }
 
-static void bc_invalidate(uint8_t drive, uint32_t lba) {
+static void bc_invalidate(uint8_t drive, uint32_t lba, uint32_t count) {
     for (int j = 0; j < BC_N; j++)
-        if (bc_tab[j].tick && bc_tab[j].drive == drive && bc_tab[j].lba == lba)
+        if (bc_tab[j].tick && bc_tab[j].drive == drive && bc_tab[j].lba - lba < count)
             bc_tab[j].tick = 0;
 }
 
 static int ata_read_sectors_unlocked(uint8_t drive, uint32_t lba, uint32_t count,
                                      uint8_t *buffer) {
     if (count == 0) return 0;
-    if (drive >= NVME_DRIVE_BASE) {
-        uint8_t ns = (uint8_t)(drive - NVME_DRIVE_BASE);
-        for (uint32_t i = 0; i < count; i++)
-            if (nvme_read_sector(ns, lba + i, buffer + i * 512) != 0) return -1;
-        return 0;
-    }
+    if (drive >= NVME_DRIVE_BASE)
+        return nvme_read_sectors(drive - NVME_DRIVE_BASE, lba, count, buffer);
     if (drive >= USBMSC_DRIVE_BASE) {
         uint8_t u = (uint8_t)(drive - USBMSC_DRIVE_BASE);
         while (count > 0) {
@@ -434,12 +458,8 @@ static int ata_read_sectors_unlocked(uint8_t drive, uint32_t lba, uint32_t count
 static int ata_write_sectors_unlocked(uint8_t drive, uint32_t lba, uint32_t count,
                                       const uint8_t *buffer) {
     if (count == 0) return 0;
-    if (drive >= NVME_DRIVE_BASE) {
-        uint8_t ns = (uint8_t)(drive - NVME_DRIVE_BASE);
-        for (uint32_t i = 0; i < count; i++)
-            if (nvme_write_sector(ns, lba + i, buffer + i * 512) != 0) return -1;
-        return 0;
-    }
+    if (drive >= NVME_DRIVE_BASE)
+        return nvme_write_sectors(drive - NVME_DRIVE_BASE, lba, count, buffer);
     if (drive >= USBMSC_DRIVE_BASE) {
         uint8_t u = (uint8_t)(drive - USBMSC_DRIVE_BASE);
         while (count > 0) {
@@ -471,7 +491,16 @@ int ata_write_sector(uint8_t drive, uint32_t lba, const uint8_t *buffer) {
 }
 
 int ata_read_sectors(uint8_t drive, uint32_t lba, uint32_t count, uint8_t *buffer) {
+    if (!count) return 0;
+    if (drive >= BLK_MAX_DRIVE || !buffer || count - 1u > 0xffffffffu - lba) return -1;
     blk_lock();
+    /* Removable USB I/O checks its live port under the topology lock.
+     * Never return a cached sector after the device has moved or gone. */
+    if(drive>=USBMSC_DRIVE_BASE && drive<NVME_DRIVE_BASE){
+        int rc=ata_read_sectors_unlocked(drive,lba,count,buffer);
+        blk_unlock();
+        return rc;
+    }
     int rc = 0;
     uint32_t i = 0;
     while (i < count && rc == 0) {
@@ -498,11 +527,52 @@ int ata_read_sectors(uint8_t drive, uint32_t lba, uint32_t count, uint8_t *buffe
 }
 
 int ata_write_sectors(uint8_t drive, uint32_t lba, uint32_t count, const uint8_t *buffer) {
+    if (!count) return 0;
+    if (drive >= BLK_MAX_DRIVE || !buffer || count - 1u > 0xffffffffu - lba) return -1;
     blk_lock();
+    /* A failed multi-sector write can still have reached the device. */
+    if (drive<AHCI_DRIVE_BASE || ata_drive_present(drive))
+        dirty_drives |= 1u<<drive;
     int rc = ata_write_sectors_unlocked(drive, lba, count, buffer);
-    if (rc == 0)
-        for (uint32_t i = 0; i < count; i++)
-            bc_invalidate(drive, lba + i);
+    if (rc == 0) dirty_drives |= 1u<<drive;
+    /* A failed multiblock request might have changed a prefix. */
+    if(drive<USBMSC_DRIVE_BASE || drive>=NVME_DRIVE_BASE)
+        bc_invalidate(drive, lba, count);
+    blk_unlock();
+    return rc;
+}
+
+static int pata_flush(uint8_t drive) {
+    uint16_t id[256];
+    if (ata_identify_pata(drive,id)!=0) return -1;
+    uint16_t base=ata_io_base(drive);
+    const int ext=(id[83]&0xe000u)==0x6000u;
+    outb(base+7,ext?0xeau:0xe7u);
+    ata_400ns(base);
+    for (uint32_t n=0;n<ATA_TIMEOUT;n++){
+        uint8_t status=inb(base+7);
+        if(!status || status==0xffu)return -1;
+        if(!(status&ATA_STAT_BSY))
+            return (status&(ATA_STAT_ERR|ATA_STAT_DF|ATA_STAT_DRQ))?-1:0;
+    }
+    return -1;
+}
+
+int ata_sync_pending(uint8_t *failed_drive) {
+    blk_lock();
+    int rc=0;
+    for(uint8_t d=0;d<BLK_MAX_DRIVE;d++){
+        const uint32_t bit=1u<<d;
+        if(!(dirty_drives&bit))continue;
+        int flush=d>=NVME_DRIVE_BASE?nvme_flush(d-NVME_DRIVE_BASE):
+                  d>=USBMSC_DRIVE_BASE?usbmsc_flush(d-USBMSC_DRIVE_BASE):
+                  d>=AHCI_DRIVE_BASE?ahci_flush(d-AHCI_DRIVE_BASE):pata_flush(d);
+        if(flush==0)dirty_drives&=~bit;
+        else {
+            if(!rc && failed_drive)*failed_drive=d;
+            rc=-1;
+        }
+    }
     blk_unlock();
     return rc;
 }

@@ -32,6 +32,7 @@
 #define PTE_D            0x040u     /* Dirty（CPU 置位） */
 #define PTE_PS           0x080u     /* 仅 PDE：4MB 大页 */
 #define PTE_G            0x100u     /* Global（CR4.PGE 时 TLB 不刷） */
+#define PTE_RAM_ALIAS    0x200u     /* software: protected PMM direct-map entry */
 
 /* 页结构物理位置：0x200000（2MB）起。
  * 低内存不可用：镜像占 0x8000-0xB8000，0xB8000 起是 VGA 文本缓冲；
@@ -40,7 +41,7 @@
  * 不能放常驻数据。故固定取 2MB（0x200000），紧跟主栈之上。 */
 #define PAGING_PD_ADDR   0x00200000u
 #define PAGING_PT_BASE   0x00201000u
-#define PAGING_PT_MAX    32u                     /* page-table pool: 128 KiB below the 3 MiB scratch */
+#define PAGING_PT_MAX    96u                     /* stays below the 3 MiB scratch */
 
 /* Identity-map ceiling: includes the kernel workspace and PMM at 42–48 MiB. */
 #define PAGING_IDENTITY_END  0x03000000u
@@ -68,9 +69,11 @@
 int paging_init(void);
 int paging_lfb_ready(void);
 
-/* Single dedicated 2 MiB high-physical MMIO window. Access only through
- * paging_mmio64_*; ordinary pointers do not map this window. */
+/* Shared pool of temporary 2 MiB high-physical MMIO slots. Access only
+ * through paging_mmio64_* from identity-mapped kernel stacks; these are
+ * not pointers in a process address space. */
 #define PAGING_MMIO64_VA 0xc0000000u
+#define PAGING_MMIO64_SPAN 0x00200000u
 /* Returns a byte offset into the temporary PAE aperture, or -1. */
 int paging_mmio64_init(uint64_t phys_2m);
 uint32_t paging_mmio64_read(uint32_t offset);
@@ -98,6 +101,14 @@ void paging_unmap(uint32_t virt);
 
 /* 页表查询：返回 0 成功（*out 得物理基址，*flags 得低 12 位属性），-1 未映射 */
 int paging_query(uint32_t virt, uint32_t *out_phys, uint32_t *out_flags);
+int paging_query_pd(uint32_t pd, uint32_t virt, uint32_t *out_phys, uint32_t *out_flags);
+
+/* Build/free an inactive process directory. These functions own image/stack
+ * page tables, not the data pages; anonymous VM manages its tables separately.
+ * Map operations cannot replace a kernel/device PDE or an existing leaf. */
+uint32_t paging_user_create(void);
+void paging_user_destroy(uint32_t pd);
+int paging_user_map(uint32_t pd, uint32_t virt, uint32_t phys, uint32_t flags);
 
 /* 统计：已映射页数 / 已用页表数 / 页目录物理地址 */
 uint32_t paging_mapped_pages(void);

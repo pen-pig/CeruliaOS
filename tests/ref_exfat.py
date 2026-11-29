@@ -68,13 +68,13 @@ def name_hash(name):
 class Exfat(object):
     """按 spec 解析一个含 exFAT 分区的裸镜像（支持带 VHD footer 的 disk.vhd）。"""
 
-    def __init__(self, path):
+    def __init__(self, path, *, device_bps=512):
         with open(path, 'rb') as f:
             raw = f.read()
         if raw[-512:-504] == b'conectix':
             raw = raw[:-512]          # 固定 VHD：数据从偏移 0，尾部是 footer
         self.raw = raw
-        self.part_off = self._locate_volume()
+        self.part_off = self._locate_volume(device_bps)
         vbr = self.raw[self.part_off:self.part_off + 512]   # 几何参数还没读，先按 512
         if vbr[3:11] != b'EXFAT   ':
             raise ExfatError('no exFAT OEM name at volume start')
@@ -90,18 +90,18 @@ class Exfat(object):
             raise ExfatError('implausible geometry bps=%d spc=%d root=%d'
                              % (self.bps, self.spc, self.root))
 
-    def _locate_volume(self):
+    def _locate_volume(self, device_bps):
         """分区起点：MBR 分区表项 1 的 LBA start；MBR 没了就退化为 0/512 探测。
 
         内核 exfat_format 只动卷内，不写 MBR，所以正常情况下 MBR 一直有效；
         兜底是为了让人为构造的裸卷也能解析。"""
         if self.raw[510:512] == b'\x55\xAA' and len(self.raw) >= 512:
             lba = _u32(self.raw, 454)
-            if 0 < lba * 512 < len(self.raw):
-                off = lba * 512
+            if 0 < lba * device_bps < len(self.raw):
+                off = lba * device_bps
                 if self.raw[off + 3:off + 11] == b'EXFAT   ':
                     return off
-        for off in (0, 512, 1048576):
+        for off in (0, device_bps, 1048576):
             if len(self.raw) > off + 512 and \
                     self.raw[off + 3:off + 11] == b'EXFAT   ':
                 return off

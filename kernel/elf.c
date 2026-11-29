@@ -55,6 +55,10 @@ _Static_assert(__builtin_offsetof(elf32_phdr_t, p_filesz) == 16, "p_filesz @16")
 _Static_assert(__builtin_offsetof(elf32_phdr_t, p_memsz) == 20, "p_memsz @20");
 _Static_assert(__builtin_offsetof(elf32_phdr_t, p_flags) == 24, "p_flags @24");
 
+#define ELF_MAX_PHDR 16u
+#define PT_DYNAMIC 2u
+#define PT_INTERP 3u
+
 /* ---------- 小工具（不依赖 libc） ---------- */
 /* memcpy/memset 来自 kernel/mem.h：内核唯一一份实现。这里原来各有一份
  * static 拷贝循环，全仓库一度有 4 份，重复到改语义时必然漏改一处。 */
@@ -74,15 +78,28 @@ static int range_in(uint32_t start, uint32_t len, uint32_t lo, uint32_t hi) {
     return 1;
 }
 
-/* ---------- 校验 ---------- */
+static int image_range(uint32_t start, uint32_t len) {
+    return range_in(start, len, USER_IMAGE_BASE, USER_IMAGE_END) ||
+           range_in(start, len, USER_IMAGE_WIDE_BASE, USER_IMAGE_WIDE_END);
+}
 
-int elf_validate(const uint8_t *buf, uint32_t size, const char **why) {
+static int input_read(const elf_input_t *in, uint32_t off, void *dst, uint32_t n) {
+    if (off > in->size || n > in->size - off) return -1;
+    if (!in->linear) return pmm_frames_read(in->frames, off, dst, n);
+    memcpy(dst, in->linear + off, n);
+    return 0;
+}
+
+/* Parse once into bounded kernel storage; neither header table nor file
+ * segment is required to be physically contiguous. */
+static int elf_parse(const elf_input_t *input, elf32_ehdr_t *eh, elf32_phdr_t *ph,
+                     const char **why) {
     #define REJ(m) do { if (why) *why = (m); return -1; } while (0)
 
-    if (buf == 0) REJ("null buffer");
-    if (size < sizeof(elf32_ehdr_t)) REJ("file smaller than ELF header");
-
-    const elf32_ehdr_t *eh = (const elf32_ehdr_t *)buf;
+    if (!input || (!input->linear && !input->frames)) REJ("null buffer");
+    uint32_t size = input->size;
+    if (size < sizeof(*eh)) REJ("file smaller than ELF header");
+    if (input_read(input, 0, eh, sizeof(*eh)) != 0) REJ("cannot read ELF header");
 
     /* magic: 0x7F 'E' 'L' 'F' */
     if (!(eh->e_ident[0] == 0x7Fu && eh->e_ident[1] == 'E' &&
@@ -95,12 +112,12 @@ int elf_validate(const uint8_t *buf, uint32_t size, const char **why) {
     if (eh->e_machine != EM_386) REJ("not EM_386 (i386)");
 
     /* 入口必须落在用户映像区内——否则等于跳进内核执行 */
-    if (!range_in(eh->e_entry, 1u, USER_IMAGE_BASE, USER_IMAGE_END))
+    if (!image_range(eh->e_entry, 1u))
         REJ("entry point outside user image area");
 
     if (eh->e_phentsize != sizeof(elf32_phdr_t)) REJ("bad e_phentsize");
     if (eh->e_phnum == 0) REJ("no program headers");
-    if (eh->e_phnum > ELF_MAX_SEG) REJ("too many program headers");
+    if (eh->e_phnum > ELF_MAX_PHDR) REJ("too many program headers");
 
     /* 程序头表本身必须完整落在文件内 */
     uint32_t pht_bytes = (uint32_t)eh->e_phnum * sizeof(elf32_phdr_t);
@@ -108,16 +125,37 @@ int elf_validate(const uint8_t *buf, uint32_t size, const char **why) {
         REJ("program header table outside file");
 
     /* 逐个 PT_LOAD 做越界/合法性检查（此时还不碰页表） */
-    const elf32_phdr_t *ph = (const elf32_phdr_t *)(buf + eh->e_phoff);
-    uint32_t nload = 0;
+    if (input_read(input, eh->e_phoff, ph, pht_bytes) != 0)
+        REJ("cannot read program headers");
+    uint32_t nload = 0, ntls = 0;
+    int exec_entry = 0;
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_INTERP || ph[i].p_type == PT_DYNAMIC)
+            REJ("dynamic ELF not supported");
+        if (ph[i].p_type == PT_TLS) {
+            if (++ntls != 1) REJ("multiple PT_TLS headers");
+            if (ph[i].p_filesz > ph[i].p_memsz || ph[i].p_memsz > ELF_TLS_MAX)
+                REJ("invalid PT_TLS size");
+            if (!ph[i].p_memsz) continue; /* GNU ld's empty optional PHDR */
+            uint32_t a = ph[i].p_align ? ph[i].p_align : 1u;
+            if (a > PAGE_SIZE || (a & (a - 1u)) || (ph[i].p_vaddr & (a - 1u)))
+                REJ("unsupported PT_TLS alignment");
+            if (!image_range(ph[i].p_vaddr, ph[i].p_memsz))
+                REJ("PT_TLS outside user image area");
+            if (ph[i].p_filesz &&
+                !range_in(ph[i].p_offset, ph[i].p_filesz, 0, size))
+                REJ("PT_TLS file range outside file");
+            continue;
+        }
         if (ph[i].p_type != PT_LOAD) continue;
-        nload++;
+        if (++nload > ELF_MAX_SEG) REJ("too many PT_LOAD segments");
         if (ph[i].p_memsz == 0) continue;            /* 空段：跳过 */
 
         if (ph[i].p_filesz > ph[i].p_memsz) REJ("p_filesz > p_memsz");
-        if (!range_in(ph[i].p_vaddr, ph[i].p_memsz, USER_IMAGE_BASE, USER_IMAGE_END))
+        if (!image_range(ph[i].p_vaddr, ph[i].p_memsz))
             REJ("segment outside user image area");
+        if ((ph[i].p_flags & PF_X) && eh->e_entry >= ph[i].p_vaddr &&
+            eh->e_entry - ph[i].p_vaddr < ph[i].p_memsz) exec_entry = 1;
         /* p_filesz=0 的段（纯 .bss）不从文件读任何字节——ld 常把它的
          * p_offset 放到下一页边界（0x1000），可能落在文件长度之外。
          * 装载侧同样只在 filesz!=0 时才拷，所以这里必须同条件校验，
@@ -125,43 +163,116 @@ int elf_validate(const uint8_t *buf, uint32_t size, const char **why) {
         if (ph[i].p_filesz != 0 &&
             !range_in(ph[i].p_offset, ph[i].p_filesz, 0u, size))
             REJ("segment file range outside file");
-        if (nload > ELF_MAX_SEG) REJ("too many PT_LOAD segments");
+        /* The loader owns whole pages, even if adjacent ELF byte ranges do
+         * not overlap. Reject an image that would replace an earlier PTE. */
+        uint32_t start = ph[i].p_vaddr & ~(PAGE_SIZE - 1u);
+        uint32_t end = align_up(ph[i].p_vaddr + ph[i].p_memsz, PAGE_SIZE);
+        for (uint16_t j = 0; j < i; ++j) {
+            if (ph[j].p_type != PT_LOAD || !ph[j].p_memsz) continue;
+            uint32_t other = ph[j].p_vaddr & ~(PAGE_SIZE - 1u);
+            uint32_t other_end = align_up(ph[j].p_vaddr + ph[j].p_memsz, PAGE_SIZE);
+            if (start < other_end && other < end) REJ("overlapping PT_LOAD pages");
+        }
     }
     if (nload == 0) REJ("no PT_LOAD segments");
+    if (!exec_entry) REJ("entry not in an executable segment");
     return 0;
     #undef REJ
 }
 
-/* ---------- 加载 ---------- */
-
-/* 回滚：把已经映射并分配的前 n 个段全部释放，保证失败时不留残骸 */
-static void unwind(elf_image_t *img) {
-    for (uint32_t s = 0; s < img->nseg; s++) {
-        uint32_t va = img->seg[s].va;
-        for (uint32_t k = 0; k < img->seg[s].pages; k++) {
-            uint32_t phys = 0;
-            if (paging_query(va, &phys, 0) == 0) pmm_free_page(phys);
-            paging_unmap(va);
-            va += PMM_PAGE_SIZE;
-        }
-    }
-    img->nseg = 0;
+int elf_validate(const elf_input_t *input, const char **why) {
+    elf32_ehdr_t eh;
+    elf32_phdr_t ph[ELF_MAX_PHDR];
+    return elf_parse(input, &eh, ph, why);
 }
 
-int elf_load(const uint8_t *buf, uint32_t size, elf_image_t *img, const char **why) {
-    #define FAIL(m) do { if (why) *why = (m); unwind(img); return -1; } while (0)
+/* ---------- 加载 ---------- */
+
+static uint32_t size_pages(uint32_t size) {
+    return (size + PAGE_SIZE - 1u) / PAGE_SIZE;
+}
+
+void elf_tls_free(const elf_tls_t *tls) {
+    if (tls->phys) pmm_free_pages(tls->phys, size_pages(tls->filesz));
+}
+
+int elf_tls_clone(const elf_tls_t *src, elf_tls_t *dst) {
+    elf_tls_t copy = *src;
+    if (src->phys) {
+        copy.phys = pmm_alloc_pages(size_pages(src->filesz));
+        if (!copy.phys) return -1;
+        memcpy((void *)copy.phys, (const void *)src->phys, src->filesz);
+    }
+    *dst = copy;
+    return 0;
+}
+
+static uint32_t stack_tls_align(const elf_tls_t *tls) {
+    return tls->align < 4u ? 4u : tls->align;
+}
+
+uint32_t elf_tls_stack_extra(const elf_tls_t *tls) {
+    if (!tls->span) return 0;
+    /* Worst-case TCB/pointer and stack alignment padding; callers allocate pages. */
+    return tls->span + stack_tls_align(tls) + 4u + 15u;
+}
+
+int elf_tls_stack_layout(const elf_tls_t *tls, uint32_t floor, uint32_t *top, uint32_t *tp) {
+    *tp = 0;
+    if (!tls->span) return 0;
+    if (*top < floor || *top - floor < 4u) return -1;
+    uint32_t base = (*top - 4u) & ~(stack_tls_align(tls) - 1u);
+    if (base < floor || base - floor < tls->span) return -1;
+    uint32_t sp = (base - tls->span) & ~15u;
+    if (sp < floor) return -1;
+    *tp = base;
+    *top = sp;
+    return 0;
+}
+
+void elf_tls_populate(const elf_tls_t *tls, uint32_t tp, uint32_t storage_at_tp) {
+    if (!tp) return;
+    uint8_t *block = (uint8_t *)(storage_at_tp - tls->span);
+    memset(block, 0, tls->span);
+    if (tls->filesz) memcpy(block, (const void *)tls->phys, tls->filesz);
+    *(uint32_t *)storage_at_tp = tp; /* i386 local-exec address-of loads %gs:0 */
+}
+
+static int map_frames(uint32_t pd, uint32_t va, const pmm_frames_t *frames, uint32_t flags) {
+    for (const pmm_frames_t *node = frames; node; node = node->next)
+        for (uint32_t i = 0; i < node->count; ++i, va += PAGE_SIZE)
+            if (paging_user_map(pd, va, node->phys[i], flags) != 0) return -1;
+    return 0;
+}
+
+static int copy_segment(const elf_input_t *input, uint32_t off, pmm_frames_t *node,
+                        uint32_t skip, uint32_t n) {
+    for (; n && node; node = node->next)
+        for (uint32_t i = 0; n && i < node->count; ++i) {
+            uint32_t take = PAGE_SIZE - skip;
+            if (take > n) take = n;
+            if (input_read(input, off, (void *)(node->phys[i] + skip), take) != 0) return -1;
+            off += take;
+            n -= take;
+            skip = 0;
+        }
+    return n ? -1 : 0;
+}
+
+int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char **why) {
+    #define FAIL(m) do { if (why) *why = (m); elf_release(img); return -1; } while (0)
 
     if (img == 0) { if (why) *why = "null image"; return -1; }
     img->nseg = 0;
     img->entry = 0;
     img->brk = 0;
+    img->tls = (elf_tls_t){0};
 
-    if (elf_validate(buf, size, why) != 0) return -1;
+    elf32_ehdr_t eh;
+    elf32_phdr_t ph[ELF_MAX_PHDR];
+    if (elf_parse(input, &eh, ph, why) != 0) return -1;
 
-    const elf32_ehdr_t *eh = (const elf32_ehdr_t *)buf;
-    const elf32_phdr_t *ph = (const elf32_phdr_t *)(buf + eh->e_phoff);
-
-    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
         if (ph[i].p_type != PT_LOAD) continue;
         if (ph[i].p_memsz == 0) continue;
 
@@ -171,66 +282,75 @@ int elf_load(const uint8_t *buf, uint32_t size, elf_image_t *img, const char **w
 
         if (img->nseg >= ELF_MAX_SEG) FAIL("segment table overflow");
 
-        /* 连续物理页：便于整段 memcpy，也便于一次性回收 */
-        uint32_t phys = pmm_alloc_pages(pages);
-        if (phys == 0) FAIL("out of physical pages");
+        pmm_frames_t *frames = pmm_frames_alloc(pages, 0);
+        if (!frames) FAIL("out of physical pages");
 
-        /* 先以 RW 映射（要写内容），最后再按段的 PF_W 收紧 */
-        for (uint32_t k = 0; k < pages; k++) {
-            if (paging_map(va_start + k * PMM_PAGE_SIZE,
-                           phys + k * PMM_PAGE_SIZE,
-                           PAGING_USR_FLAGS) != 0) {
-                pmm_free_pages(phys, pages);
-                FAIL("paging_map failed");
-            }
-        }
-
+        uint32_t flags = ph[i].p_flags & PF_W ? PTE_RW : 0;
         img->seg[img->nseg].va    = va_start;
         img->seg[img->nseg].pages = pages;
-        img->seg[img->nseg].phys  = phys;
+        img->seg[img->nseg].frames = frames;
+        img->seg[img->nseg].flags = flags;
         img->nseg++;
 
-        /* 整段清零：既保证 bss 为零，也避免把上一任使用者的内核数据
-         * 泄漏给用户态（页刚从 pmm 出来，内容未知）。 */
-        memset((void *)va_start, 0, pages * PMM_PAGE_SIZE);
-
-        /* 文件部分 */
-        if (ph[i].p_filesz != 0)
-            memcpy((void *)ph[i].p_vaddr, buf + ph[i].p_offset, ph[i].p_filesz);
-
-        /* W^X：不可写段改为只读（无 NX，执行不可禁，但至少不能就地改码） */
-        if ((ph[i].p_flags & PF_W) == 0u) {
-            for (uint32_t k = 0; k < pages; k++) {
-                paging_map(va_start + k * PMM_PAGE_SIZE,
-                           phys + k * PMM_PAGE_SIZE,
-                           PTE_US);
-            }
-        }
+        /* Allocator already cleared BSS/padding before installing final PTEs. */
+        if (copy_segment(input, ph[i].p_offset, frames, ph[i].p_vaddr - va_start,
+                         ph[i].p_filesz) != 0) FAIL("cannot read ELF segment");
+        if (map_frames(pd, va_start, frames, flags) != 0)
+            FAIL("ELF mapping conflict or no page table");
 
         uint32_t seg_end = ph[i].p_vaddr + ph[i].p_memsz;
         if (seg_end > img->brk) img->brk = align_up(seg_end, PMM_PAGE_SIZE);
     }
 
-    img->entry = eh->e_entry;
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        if (ph[i].p_type != PT_TLS || !ph[i].p_memsz) continue;
+        uint32_t align = ph[i].p_align ? ph[i].p_align : 1u;
+        uint32_t filesz = ph[i].p_filesz;
+        uint32_t phys = 0;
+        /* The file's PT_LOAD copy may be writable; never use it as the
+         * source for new workers. Keep the original file bytes in ring 0. */
+        if (filesz) {
+            phys = pmm_alloc_pages(size_pages(filesz));
+            if (!phys) FAIL("out of physical pages for TLS template");
+            if (input_read(input, ph[i].p_offset, (void *)phys, filesz) != 0) {
+                pmm_free_pages(phys, size_pages(filesz));
+                FAIL("cannot read TLS template");
+            }
+        }
+        img->tls = (elf_tls_t){phys, filesz, align_up(ph[i].p_memsz, align), align};
+        break;
+    }
+    img->entry = eh.e_entry;
     return 0;
     #undef FAIL
 }
 
-int elf_unload(const elf_image_t *img) {
-    if (img == 0) return -1;
-    for (uint32_t s = 0; s < img->nseg; s++) {
-        uint32_t va = img->seg[s].va;
-        /* 用装载时记录的物理地址归还，不回查页表：
-         * 页表是"共享可变状态"，回查会把回收的正确性建立在
-         * "这期间没人动过 PTE"这个假设上。谁分配谁记账，回收只看账。 */
-        uint32_t phys = img->seg[s].phys;
-        for (uint32_t k = 0; k < img->seg[s].pages; k++) {
-            pmm_free_page(phys + k * PMM_PAGE_SIZE);
-            paging_unmap(va);
-            va += PMM_PAGE_SIZE;
-        }
+void elf_release(elf_image_t *img) {
+    elf_tls_free(&img->tls);
+    img->tls = (elf_tls_t){0};
+    for (uint32_t s = 0; s < img->nseg; s++)
+        pmm_frames_release(img->seg[s].frames);
+    img->nseg = 0;
+}
+
+int elf_clone(const elf_image_t *src, uint32_t pd, elf_image_t *dst) {
+    dst->entry = src->entry;
+    dst->brk = src->brk;
+    dst->nseg = 0;
+    dst->tls = (elf_tls_t){0};
+    for (uint32_t i = 0; i < src->nseg; ++i) {
+        pmm_frames_t *frames = pmm_frames_alloc(src->seg[i].pages, src->seg[i].frames);
+        if (!frames) goto fail;
+        dst->seg[i] = src->seg[i];
+        dst->seg[i].frames = frames;
+        ++dst->nseg;
+        if (map_frames(pd, dst->seg[i].va, frames, dst->seg[i].flags) != 0) goto fail;
     }
+    if (elf_tls_clone(&src->tls, &dst->tls) != 0) goto fail;
     return 0;
+fail:
+    elf_release(dst);
+    return -1;
 }
 
 /* ---------- 自检 ---------- */
@@ -260,6 +380,7 @@ int elf_selftest(elf_puts_fn out) {
     /* 构造一个最小合法 ELF：1 个 PT_LOAD，代码段在 0x400000 */
     static uint8_t good[sizeof(elf32_ehdr_t) + sizeof(elf32_phdr_t) + 16];
     memset(good, 0, sizeof(good));
+    const elf_input_t input = {sizeof(good), good, 0};
     elf32_ehdr_t *eh = (elf32_ehdr_t *)good;
     good[0] = 0x7F; good[1] = 'E'; good[2] = 'L'; good[3] = 'F';
     good[4] = ELFCLASS32; good[5] = ELFDATA2LSB; good[6] = EV_CURRENT;
@@ -279,7 +400,7 @@ int elf_selftest(elf_puts_fn out) {
     ph->p_flags = PF_R | PF_X;
 
     const char *why = 0;
-    int ok = (elf_validate(good, sizeof(good), &why) == 0);
+    int ok = (elf_validate(&input, &why) == 0);
     out("  valid ELF accepted: ");
     out(ok ? "yes [OK]\n" : "NO [FAIL] ");
     if (!ok) { out(why ? why : "?"); out("\n"); fail++; }
@@ -294,7 +415,7 @@ int elf_selftest(elf_puts_fn out) {
         uint8_t old = good[bad[i].off];
         good[bad[i].off] = bad[i].val;
         uint32_t used_before = pmm_used_pages();
-        ok = (elf_validate(good, sizeof(good), &why) != 0);
+        ok = (elf_validate(&input, &why) != 0);
         ok = ok && (pmm_used_pages() == used_before);   /* 校验阶段不得动页 */
         out("  reject "); out(bad[i].name); out(": ");
         out(ok ? "yes [OK]\n" : "NO [FAIL]\n");
@@ -306,7 +427,7 @@ int elf_selftest(elf_puts_fn out) {
     {
         uint32_t old_entry = eh->e_entry;
         eh->e_entry = 0x00100000u;
-        ok = (elf_validate(good, sizeof(good), &why) != 0);
+        ok = (elf_validate(&input, &why) != 0);
         out("  reject entry into kernel: ");
         out(ok ? "yes [OK]\n" : "NO [FAIL]\n");
         if (!ok) fail++;
@@ -317,7 +438,7 @@ int elf_selftest(elf_puts_fn out) {
     {
         uint32_t old_memsz = ph->p_memsz;
         ph->p_memsz = 0x10000000u;                     /* 256MB，远超映像区 */
-        ok = (elf_validate(good, sizeof(good), &why) != 0);
+        ok = (elf_validate(&input, &why) != 0);
         out("  reject oversized segment: ");
         out(ok ? "yes [OK]\n" : "NO [FAIL]\n");
         if (!ok) fail++;
@@ -329,7 +450,7 @@ int elf_selftest(elf_puts_fn out) {
         uint32_t old_off = ph->p_offset, old_fsz = ph->p_filesz;
         ph->p_offset = 0xFFFFF000u;
         ph->p_filesz = 0x2000u;
-        ok = (elf_validate(good, sizeof(good), &why) != 0);
+        ok = (elf_validate(&input, &why) != 0);
         out("  reject segment past EOF: ");
         out(ok ? "yes [OK]\n" : "NO [FAIL]\n");
         if (!ok) fail++;
@@ -343,25 +464,28 @@ int elf_selftest(elf_puts_fn out) {
         /* 把 4 字节 payload 写成一个可识别的立即数（0x90 0x90 0xEB 0xFE = nop;nop;jmp .） */
         uint8_t *payload = good + sizeof(elf32_ehdr_t) + sizeof(elf32_phdr_t);
         payload[0] = 0x90; payload[1] = 0x90; payload[2] = 0xEB; payload[3] = 0xFE;
-        ok = (elf_load(good, sizeof(good), &img, &why) == 0);
+        uint32_t pd = paging_user_create();
+        ok = pd && elf_load(&input, pd, &img, &why) == 0;
         out("  load: ");
         out(ok ? "[OK]\n" : "[FAIL] ");
         if (!ok) { out(why ? why : "?"); out("\n"); fail++; }
         if (ok) {
             /* 段只读（PF_W 未置）-> W^X：读可以，写应被拒 */
-            volatile uint8_t *code = (volatile uint8_t *)USER_IMAGE_BASE;
+            volatile uint8_t *code = (volatile uint8_t *)pmm_frames_phys_at(img.seg[0].frames, 0);
             out("  payload at entry: ");
             out((code[0] == 0x90 && code[2] == 0xEB) ? "readback OK\n" : "readback FAIL\n");
             if (!(code[0] == 0x90 && code[2] == 0xEB)) fail++;
 
             uint32_t phys = 0, flags = 0;
-            int q = paging_query(USER_IMAGE_BASE, &phys, &flags);
+            int q = paging_query_pd(pd, USER_IMAGE_BASE, &phys, &flags);
             int ro = (q == 0) && ((flags & PTE_RW) == 0u) && ((flags & PTE_US) != 0u);
             out("  W^X (text not writable): ");
             out(ro ? "yes [OK]\n" : "NO [FAIL]\n");
             if (!ro) fail++;
 
-            elf_unload(&img);
+            paging_user_destroy(pd);
+            pd = 0;
+            elf_release(&img);
             out("  unload returns pages: ");
             out((pmm_used_pages() == used_before) ? "yes [OK]\n" : "NO [FAIL]\n");
             if (pmm_used_pages() != used_before) {
@@ -370,6 +494,7 @@ int elf_selftest(elf_puts_fn out) {
                 fail++;
             }
         }
+        paging_user_destroy(pd);
     }
 
     out(fail == 0 ? "  result: PASS\n" : "  result: FAIL\n");

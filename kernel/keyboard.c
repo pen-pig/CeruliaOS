@@ -14,6 +14,7 @@ static int keyboard_buffer[KEYBOARD_BUFFER_SIZE];  // 键存 int，支持扩展�
 static int buffer_start = 0;
 static int buffer_end = 0;
 static int private_input;
+static int controller_configured;
 
 void keyboard_set_private_input(int enabled) { private_input = enabled; }
 int keyboard_private_input(void) { return private_input; }
@@ -93,8 +94,20 @@ int keyboard_init(void) {
     outb(0x64, 0xAE);
     rc = 0;
 done:
+    controller_configured=rc==0;
     irq_restore(flags);
     return rc;
+}
+
+void keyboard_try_reboot(void) {
+    if(!controller_configured)return;
+    uint32_t irq=irq_save_disable();
+    int ready=kb_wait(2,0)==0;
+    if(ready)outb(0x64,0xfe);
+    irq_restore(irq);
+    uint32_t start=g_pit_ticks;
+    for(uint32_t n=0;ready && n<8000000u && g_pit_ticks-start<250u;n++)
+        asm volatile("pause");
 }
 
 /* 调试计数：中断次数与最后的 scancode 放全局，便于 QEMU monitor 查内存验证 */

@@ -43,6 +43,7 @@
 /* stat(2)：取路径的属性（ebx=路径，ecx=用户 user_stat_t*）。
  * 写回 size 与 is_dir；路径不存在返回 -1。 */
 #define SYS_STAT    47u
+#include "../user/runtime_abi.h"
 #define MAX_READDIR_ENTRIES 128u
 /* waitpid 的 options 标志位（内核侧与 libc 共用，必须一致） */
 #define WNOHANG     1               /* 非阻塞：子进程还在跑则立即返回（不收割） */
@@ -67,6 +68,8 @@
 #define USER_CODE_VA    0x00400000u              /* ELF 映像装载基准 */
 #define USER_IMAGE_BASE 0x00400000u
 #define USER_IMAGE_END  0x00800000u              /* 映像区上界（不含） */
+#define USER_IMAGE_WIDE_BASE 0x10000000u
+#define USER_IMAGE_WIDE_END  0x40000000u
 #define USER_STACK_TOP  0x00800000u              /* 栈顶，向下增长 */
 #define USER_STACK_PAGES 4u                      /* 16KB 用户栈 */
 

@@ -6,6 +6,8 @@ Windows 下用 Git Bash 执行 `bash uefi/build.sh`，同时生成 `BOOTIA32.EFI
 `BOOTX64.EFI`。脚本需要 i686 交叉 GCC、带 PE/PE32+ 支持的 MinGW-w64 GCC/ld/objcopy
 以及 NASM。可用 `EZOS_TOOLS`、`EZOS_EFI_MINGW_BIN` 指向本机工具；单个工具也可通过
 相应的 `EZOS_CC`、`EZOS_EFI_X64_CC`、`EZOS_EFI_LD`、`EZOS_EFI_OBJCOPY`、`EZOS_NASM` 覆盖。
+Linux/WSL 可用 `bash uefi/build-llvm.sh` 构建通常的未签名 IA32/x64 EFI 应用，依赖
+Clang、lld-link 和 NASM。可传一个输出目录。它只生成独立加载器，不内嵌内核。
 
 构建内核后执行 `python tools/make_usb_image.py --require-x64` 打包。检查器会分别校验
 EFI 文件的 PE 架构和子系统，不能用改名的 IA32 文件替代 x64 文件。用
@@ -14,8 +16,11 @@ EFI 文件的 PE 架构和子系统，不能用改名的 IA32 文件替代 x64 �
 x64 EFI 应用使用微软 x64 调用约定。退出固件服务后，从低于 4 GiB 的转换代码进入
 32 位兼容段，退出长模式，安装内核和启动参数，然后跳至既有 i686 入口。两种加载器都先检查
 内核固定工作区是否可回收，内存映射交接优先保留低地址描述符。不需要单独构建第二份内核。
-普通 EFI 应用未签名。启动时直连 xHCI 根口的 Boot Protocol 键鼠可以由内核接管，
-不包括 Hub、热插拔和 USB 大容量存储。
+普通 EFI 应用未签名。加载器在 ExitBootServices 前从 UEFI 配置表校验并复制 ACPI
+RSDP；内核独立解析 FADT/DSDT，支持 ACPI S5 和 FADT RESET_REG，不需要调用宿主电源服务。
+旧加载器与传统 BIOS 仍可用传统 RSDP 扫描。硬件缩减型 S5 仅实现常见字节 IO/MMIO 寄存器；
+尚无通用 AML 解释器，也不解析位于 4 GiB 以上的 ACPI 描述符表。
+启动后的键鼠与 USB 大容量存储由内核接管，范围与限制见 [USB 启动说明](../docs/USB_BOOT.md)。
 
 ## Secure Boot 镜像
 
@@ -173,7 +178,7 @@ U3 加载并跳转内核后，要让内核能访问该 LFB，必须：
 - `EZEFI:uefi magic@0x5010 ok` 在 0x5010 写下 `'UEFI'`（0x55454649）供内核识别启动路径
 - `EZEFI:map n=<N>`            ExitBootServices 前取到内存映射描述符
 - `EZEFI:ebs ok`               ExitBootServices 成功
-- `EZEFI:mmap handoff size=<N>`把内存映射交接给内核（头 @0x5020，表 @0x5100）
+- `EZEFI:mmap handoff size=<N>` 把与页池有关的描述符交接给内核（头 @0x5020，表 @0x5100）。只有 0x5030 的完整性标记存在，内核才允许使用经固件确认的 64–256 MiB 扩展页；旧加载器仍走低页池。
 
 ## U3：内核接收 UEFI 启动参数 + legacy/UEFI 双路径（提交 9bd0c3a）
 

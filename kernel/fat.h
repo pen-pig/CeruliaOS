@@ -2,6 +2,7 @@
 #define FAT_H
 
 #include "types.h"
+#include "file_sink.h"
 
 /* FAT12/16/32 卷信息（挂载后只读快照，供 fs.c 统一导出） */
 typedef struct {
@@ -31,7 +32,7 @@ typedef struct {
 int fat_probe(const uint8_t *boot_sector);
 
 /* 在 drive 号盘 part_start 扇区处挂载 FAT 卷；成功返回 12/16/32，失败返回 0 */
-int fat_mount(uint8_t drive, uint32_t part_start);
+int fat_mount(uint8_t drive, uint32_t part_start, uint32_t extent);
 
 /* 将整盘格式化为 FAT12/16/32（MBR + LBA1 单分区）并挂载；
  * 成功返回 12/16/32，失败返回 -1 */
@@ -42,6 +43,7 @@ const fat_info_t *fat_get_info(void);
 
 /* 与 exFAT 相同语义的文件/目录 API（fs.c 分发调用） */
 int      fat_read_file(const char *name, uint8_t *buffer, uint32_t max_size);
+int      fat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx);
 uint32_t fat_get_file_size(const char *name);
 int      fat_create_file(const char *name, const uint8_t *data, uint32_t size);
 int      fat_delete_file(const char *name);

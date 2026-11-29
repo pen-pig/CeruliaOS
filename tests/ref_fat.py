@@ -50,7 +50,7 @@ class Fat(object):
         self.path = path
         self.f = open(path, "rb")
         try:
-            self.part_off = self._locate_volume(part_off)
+            self.part_off = self._locate_volume() if part_off is None else part_off
             self._parse_bpb()
         except Exception:
             self.f.close()
@@ -70,9 +70,10 @@ class Fat(object):
 
     # ---------- 底层读 ----------
     def sector(self, n):
-        self.f.seek(self.part_off + n * 512)
-        d = self.f.read(512)
-        if len(d) < 512:
+        bps = getattr(self, "bps", 512)  # BPB is read before the geometry is known.
+        self.f.seek(self.part_off + n * bps)
+        d = self.f.read(bps)
+        if len(d) < bps:
             raise FatError("short read at sector %d" % n)
         return d
 
@@ -92,7 +93,7 @@ class Fat(object):
         self.f.flush()
 
     # ---------- 分区定位 ----------
-    def _locate_volume(self, part_off):
+    def _locate_volume(self):
         mbr = self._pread(0, 512)
         if len(mbr) < 512 or mbr[510] != 0x55 or mbr[511] != 0xAA:
             return 0                      # 无有效签名：整盘当卷

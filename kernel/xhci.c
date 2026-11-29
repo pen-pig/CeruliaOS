@@ -1,7 +1,7 @@
-/* xHCI 1.x polling driver for HID on root ports and cascaded hubs.
+/* xHCI 1.x polling driver for HID and direct-port BOT mass storage.
  * DMA uses kernel-owned rings and bounded bounce buffers, never caller
  * addresses. The input service handles post-boot attach/detach.
- * No bulk, streams, or isochronous transport in this driver. */
+ * No streams (UAS) or isochronous transport in this driver. */
 #include "xhci.h"
 #include "pci.h"
 #include "paging.h"
@@ -22,6 +22,7 @@
 #define ISP (1u << 2)
 #define IDT (1u << 6)
 #define INT_DISABLE (1u << 10)
+#define BULK_BYTES (16u * 1024u)
 #define PORTSC(n) (0x400u + (uint32_t)(n) * 16u)
 #define PORT_RW ((1u << 9) | (3u << 14) | (7u << 25))
 #define PORT_CHANGES (0x7fu << 17)
@@ -39,12 +40,19 @@ typedef struct {
     uint32_t address,residual;
 } hid_ep_t;
 typedef struct {
+    ring_t ring;
+    uint32_t pending, code, residual;
+    uint16_t mps;
+    uint8_t dci, burst;
+} bulk_ep_t;
+typedef struct {
     uint32_t out[32 * 16] __attribute__((aligned(4096)));
     uint32_t in[33 * 16] __attribute__((aligned(4096)));
     ring_t ep0;
     hid_ep_t hid[XHCI_HID_ENDPOINTS];
+    bulk_ep_t bulk[2]; /* OUT then IN */
     uint8_t ctrl_buf[1024] __attribute__((aligned(1024)));
-    uint8_t slot,speed,mps0,root,is_hub,ctrl_dead,depth;
+    uint8_t slot,speed,mps0,root,is_hub,ctrl_dead,depth,bulk_dead;
     uint32_t route,tt;
     uint32_t ctrl_status,ctrl_data,ctrl_code,ctrl_residual;
 } device_t;
@@ -56,12 +64,15 @@ typedef struct {
     trb_t events[EVENT_N] __attribute__((aligned(4096)));
     trb_t erst __attribute__((aligned(64)));
     ring_t command;
+    /* Never crosses the xHCI Normal TRB's 64 KiB boundary. One synchronous
+     * BOT request at a time; no DMA to user, filesystem, or caller buffers. */
+    uint8_t bulk_buf[BULK_BYTES] __attribute__((aligned(BULK_BYTES)));
     const pci_device_t *pdev;
     volatile uint8_t *cap, *op, *rt, *db;
     uint32_t event_next, event_cycle, stride, cmd_addr, cmd_code, cmd_slot;
     uint8_t ports[ROOT_PORTS], port_device[ROOT_PORTS+DEVICES], slot_type[ROOT_PORTS];
     uint32_t slot_count, port_count;
-    int connected, running, high_mmio;
+    int connected, running, high_mmio, bulk_unsafe;
     uint64_t mmio_base;
     uint32_t mmio_size;
 } xhci_t;
@@ -165,6 +176,11 @@ static void poll_events(xhci_t *hc) {
                         d->ctrl_code = code;
                     }
                 } else {
+                    bulk_ep_t *b=&d->bulk[dci&1u];
+                    if(b->dci==dci && b->pending && ptr==b->pending){
+                        b->residual=status&0xffffffu;
+                        b->code=code;
+                    }
                     for(unsigned j=0;j<XHCI_HID_ENDPOINTS;j++){
                         hid_ep_t *h=&d->hid[j];
                         if(h->dci==dci && h->pending && ptr==h->address){
@@ -183,7 +199,7 @@ static void poll_events(xhci_t *hc) {
     if (seen) wr64(hc,hc->rt,0x38,addr(&hc->events[hc->event_next])|8u); /* ERDP/EHB */
 }
 
-static int wait_event(xhci_t *hc,const uint32_t *code,int command_wait) {
+static int wait_event_for(xhci_t *hc,const uint32_t *code,int command_wait,uint32_t ms) {
     uint32_t start = g_pit_ticks;
     for (uint32_t i = 0; i < 20000000u; i++) {
         uint32_t flags=irq_save_disable();
@@ -191,12 +207,16 @@ static int wait_event(xhci_t *hc,const uint32_t *code,int command_wait) {
         int done=*code!=0;
         irq_restore(flags);
         if (done) return 1;
-        if ((uint32_t)(g_pit_ticks - start) >= 500u || (rd(hc,hc->op, 4) & 0x1001u)) break;
+        if ((uint32_t)(g_pit_ticks - start) >= ms || (rd(hc,hc->op, 4) & 0x1001u)) break;
         asm volatile("pause");
     }
     if(command_wait || (rd(hc,hc->op,4)&0x1001u))
         stop_controller(hc,"xHCI: event timeout; controller disabled");
     return 0;
+}
+
+static int wait_event(xhci_t *hc,const uint32_t *code,int command_wait) {
+    return wait_event_for(hc,code,command_wait,500u);
 }
 
 static int cmd(xhci_t *hc,uint32_t type_bits, uint32_t lo) {
@@ -356,7 +376,7 @@ static int setup(xhci_t *hc,const pci_device_t *selected) {
     }
     for (uint32_t i = 0; i < hc->port_count && hc->connected < (int)DEVICES; i++)
         if (rd(hc,hc->op, PORTSC(i)) & 1u) hc->ports[hc->connected++] = (uint8_t)i;
-    dmesg_write("xHCI: controller ready (root-port HID polling)");
+    dmesg_write("xHCI: controller ready (HID polling / root-port BOT)");
     return 1;
 fail:
     stop_controller(hc,"xHCI: initialization failed; controller disabled");
@@ -576,6 +596,10 @@ int xhci_configure_hid(unsigned ctl,int port, uint8_t ep, uint16_t mps, uint8_t 
     if(!d || ep<0x81 || ep>0x8f || !interval || !mps || mps>64)return -1;
     hid_ep_t *h=0;
     unsigned max=dci;
+    for(unsigned j=0;j<2;j++){
+        if(d->bulk[j].dci==dci)return -1;
+        if(d->bulk[j].dci>max)max=d->bulk[j].dci;
+    }
     for(unsigned j=0;j<XHCI_HID_ENDPOINTS;j++){
         if(d->hid[j].dci==dci)return -1;
         if(!d->hid[j].dci && !h)h=&d->hid[j];
@@ -641,4 +665,122 @@ int xhci_interrupt_in(unsigned ctl,int port, uint8_t ep, uint8_t *buf, int len, 
     }
     irq_restore(flags);
     return 0;
+}
+
+/* Root-port BOT only for now. A pending connect change is treated as
+ * removal even if a replacement device already reasserted CCS. */
+static int bulk_link(xhci_t *hc,const device_t *d) {
+    return d && !d->route &&
+           (rd(hc,hc->op,PORTSC(d->root)) & (3u | (1u << 17))) == 3u;
+}
+
+static int bulk_packet_ok(unsigned speed,unsigned mps,unsigned burst) {
+    switch(speed){
+    case 1: return !burst && (mps==8 || mps==16 || mps==32 || mps==64);
+    case 3: return !burst && mps==512;
+    case 4: return mps==1024 && burst<=15;
+    default: return 0;
+    }
+}
+
+static int bulk_configure(xhci_t *hc,device_t *d, int replace) {
+    uint32_t mask=0,max=oc(hc,d,0)[0]>>27;
+    memset(d->in,0,sizeof(d->in));
+    uint32_t *slot=ic(hc,d,1);
+    memcpy(slot,oc(hc,d,0),hc->stride*sizeof(uint32_t));
+    for(unsigned i=0;i<2;i++){
+        bulk_ep_t *b=&d->bulk[i];
+        mask|=1u<<b->dci;
+        if(b->dci>max)max=b->dci;
+        ring_init(&b->ring);
+        b->pending=b->code=b->residual=0;
+        uint32_t *ep=ic(hc,d,b->dci+1u);
+        ep[1]=((uint32_t)b->mps<<16)|((uint32_t)b->burst<<8)|((i?6u:2u)<<3)|(3u<<1);
+        ep[2]=addr(b->ring.trb)|1u;
+        ep[4]=b->mps; /* Average TRB Length; Max ESIT payload is zero for bulk. */
+    }
+    ic(hc,d,0)[0]=replace?mask:0;
+    ic(hc,d,0)[1]=mask|1u;
+    slot[0]=(slot[0]&0x07ffffffu)|(max<<27);
+    slot[3]=0;
+    return cmd(hc,TRB(12)|((uint32_t)d->slot<<24),addr(d->in))<0 ? -1 : 0;
+}
+
+int xhci_configure_bulk(unsigned ctl,int port, uint8_t ein,uint16_t in_mps,uint8_t in_burst,
+                        uint8_t eout,uint16_t out_mps,uint8_t out_burst) {
+    xhci_t *hc=host(ctl);
+    if(!hc || hc->bulk_unsafe)return -1;
+    device_t *d=device_at(hc,port);
+    if(!bulk_link(hc,d) || d->bulk_dead || d->bulk[0].dci ||
+       ein<0x81 || ein>0x8f || eout<1 || eout>15 ||
+       !bulk_packet_ok(d->speed,in_mps,in_burst) || !bulk_packet_ok(d->speed,out_mps,out_burst))
+        return -1;
+    uint8_t in_dci=2u*(ein&15u)+1u,out_dci=2u*eout;
+    for(unsigned j=0;j<XHCI_HID_ENDPOINTS;j++)
+        if(d->hid[j].dci==in_dci || d->hid[j].dci==out_dci)return -1;
+    d->bulk[0].dci=out_dci; d->bulk[0].mps=out_mps; d->bulk[0].burst=out_burst;
+    d->bulk[1].dci=in_dci; d->bulk[1].mps=in_mps; d->bulk[1].burst=in_burst;
+    if(bulk_configure(hc,d,0)==0)return 0;
+    d->bulk_dead=1;
+    return -1;
+}
+
+int xhci_storage_present(unsigned ctl,int port) {
+    xhci_t *hc=host(ctl);
+    if(!hc || hc->bulk_unsafe)return 0;
+    device_t *d=device_at(hc,port);
+    return bulk_link(hc,d) && !d->bulk_dead && d->bulk[0].dci && d->bulk[1].dci;
+}
+
+int xhci_bulk_xfer(unsigned ctl,int port,uint8_t ep,uint8_t *buf,int len,int mps,int *actual) {
+    if(actual)*actual=0;
+    xhci_t *hc=host(ctl);
+    if(!hc || hc->bulk_unsafe || !buf || len<1 || len>(int)BULK_BYTES ||
+       !(ep&15u) || (ep&0x70u))return -1;
+    device_t *d=device_at(hc,port);
+    if(!bulk_link(hc,d) || d->bulk_dead)return -1;
+    unsigned in=!!(ep&0x80u);
+    bulk_ep_t *b=&d->bulk[in];
+    if(b->dci!=2u*(ep&15u)+in || b->mps!=mps || b->pending)return -1;
+    if(!in)memcpy(hc->bulk_buf,buf,(uint32_t)len);
+    uint32_t irq=irq_save_disable();
+    b->code=b->residual=0;
+    b->pending=enqueue(&b->ring,addr(hc->bulk_buf),0,(uint32_t)len,TRB(1)|IOC|(in?ISP:0));
+    fence();
+    wr(hc,hc->db,d->slot*4u,b->dci);
+    irq_restore(irq);
+    if(!wait_event_for(hc,&b->code,0,1500u)){
+        /* Without a completion, DMA ownership is unknown. Never reuse
+         * this controller's storage buffer; independent HID DMA can run. */
+        hc->bulk_unsafe=1;
+        dmesg_write("xHCI: BOT transfer timeout; storage disabled on controller");
+        return -1;
+    }
+    b->pending=0;
+    if((b->code!=1 && b->code!=13) || b->residual>(uint32_t)len || !bulk_link(hc,d))return -1;
+    len-=(int)b->residual;
+    if(in && len)memcpy(buf,hc->bulk_buf,(uint32_t)len);
+    if(actual)*actual=len;
+    return 0;
+}
+
+void xhci_bulk_tog_reset(unsigned ctl,int port) {
+    xhci_t *hc=host(ctl);
+    if(!hc || hc->bulk_unsafe)return;
+    device_t *d=device_at(hc,port);
+    if(!bulk_link(hc,d) || d->bulk_dead || !d->bulk[0].dci || !d->bulk[1].dci)return;
+    /* xHCI §4.6.6/§4.6.8: stop active endpoint rings, reset halted
+     * rings, then reset the toggles/sequence numbers by replacing only
+     * these two contexts. Never recycle a ring still owned by DMA. */
+    for(unsigned i=0;i<2;i++){
+        unsigned dci=d->bulk[i].dci;
+        uint32_t state=*(volatile uint32_t *)oc(hc,d,dci)&7u;
+        uint32_t bits=((uint32_t)d->slot<<24)|(dci<<16);
+        if(state==3)continue;
+        if((state!=1 && state!=2) || cmd(hc,TRB(state==1?15:14)|bits,0)<0)goto fail;
+    }
+    if(bulk_configure(hc,d,1)==0)return;
+fail:
+    d->bulk_dead=1;
+    dmesg_write("xHCI: BOT reset failed; storage disabled on port");
 }

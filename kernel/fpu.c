@@ -11,6 +11,8 @@
  */
 #include "fpu.h"
 #include "dmesg.h"
+#include "irqflags.h"
+#include "../user/runtime_abi.h"
 
 /* fnstenv 的 28 字节布局：控制字 +0，状态字 +4（16 位字段各占 4 字节槽） */
 typedef struct {
@@ -23,7 +25,19 @@ typedef struct {
     uint32_t opsel;
 } __attribute__((packed)) fpu_env_t;
 
-static int g_fpu_ok;                          /* 探测结果缓存 */
+static uint32_t g_caps;
+static fpu_state_t g_reset;
+
+#define CPU_FXSR (1u << 24)
+#define CPU_SSE  (1u << 25)
+#define CPU_SSE2 (1u << 26)
+#define CR0_MP   (1u << 1)
+#define CR0_EM   (1u << 2)
+#define CR0_TS   (1u << 3)
+#define CR0_NE   (1u << 5)
+#define CR4_OSFXSR    (1u << 9)
+#define CR4_OSXMMEXCPT (1u << 10)
+#define CR4_OSXSAVE   (1u << 18)
 
 /* gcc 的 387 后端要求这些运算出现在独立函数里（跨 basic block 的
  * 浮点比较会让 gcc 生成 fnstsw/fwait 序列，全都合法）。 */
@@ -37,7 +51,7 @@ static double f_neg(double a)        { return -a; }
  * 这是架构规定的权威判定；哨兵探测（fninit+fnstenv）是行为佐证。
  * 2026-10-20 VMware 实测：哨兵失败但 CPUID 未见数据——两者都打，
  * 哪个说谎一看便知。 */
-static int cpuid_has_fpu(void) {
+static uint32_t cpuid_features(void) {
     uint32_t eax, ebx, ecx, edx;
     asm volatile(
         "xor %%eax, %%eax\n"
@@ -50,12 +64,12 @@ static int cpuid_has_fpu(void) {
         "mov %%edx, %[edx]\n"
         "jmp 2f\n"
         "1:\n"
-        "mov $-1, %[edx]\n"             /* 老 CPU：无 leaf 1 */
+        "xor %[edx], %[edx]\n"
         "2:\n"
         : [edx] "=r"(edx), "=a"(eax), "=b"(ebx), "=c"(ecx)
         :
         : "cc");
-    return (edx & 1u) != 0;
+    return edx;
 }
 
 static void fpu_diag_line(const char *tag, uint32_t v) {
@@ -74,6 +88,19 @@ static void fpu_diag_line(const char *tag, uint32_t v) {
 }
 
 int fpu_init(void) {
+    uint32_t edx = cpuid_features();
+    if (!(edx & 1u)) return -1;
+    uint32_t irq = irq_save_disable();
+    uint32_t cr0, cr4;
+    asm volatile("mov %%cr0,%0" : "=r"(cr0));
+    cr0 = (cr0 | CR0_MP | CR0_NE) & ~(CR0_EM | CR0_TS);
+    asm volatile("mov %0,%%cr0" :: "r"(cr0) : "memory");
+    int fx = (edx & (CPU_FXSR | CPU_SSE)) == (CPU_FXSR | CPU_SSE);
+    asm volatile("mov %%cr4,%0" : "=r"(cr4));
+    cr4 &= ~(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE); /* No AVX/XSAVE ABI. */
+    if (fx) cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
+    asm volatile("mov %0,%%cr4" :: "r"(cr4) : "memory");
+
     fpu_env_t env;
     env.ctrl   = 0x5A5A5A5Au;                 /* 哨兵：无 FPU 时保持不变 */
     env.status = 0xA5A5A5A5u;
@@ -89,19 +116,51 @@ int fpu_init(void) {
      * 必须 mask 0xFFFF 再比，否则 VMware 上哨兵永远假阴性。 */
     int sentinel_ok = ((env.ctrl & 0xFFFFu) == 0x037Fu)
                    && ((env.status & 0xFFFFu) == 0u);
-    int cpuid_ok = cpuid_has_fpu();
+    /* Build a clean state, not a snapshot of firmware's stale physical
+     * registers. FNINIT only marks the x87 tags empty; it does not zero STn. */
+    g_caps = RUNTIME_CAP_X87;
+    if (fx) {
+        g_caps |= RUNTIME_CAP_SSE;
+        if (edx & CPU_SSE2) g_caps |= RUNTIME_CAP_SSE2;
+        g_reset.bytes[0] = 0x7f;
+        g_reset.bytes[1] = 0x03; /* x87 control word */
+        g_reset.bytes[24] = 0x80;
+        g_reset.bytes[25] = 0x1f; /* MXCSR: exceptions masked, round-to-nearest */
+    } else {
+        asm volatile("fninit; fldz; fldz; fldz; fldz; fldz; fldz; fldz; fldz; fninit"
+                     ::: "st", "memory");
+        fpu_save(&g_reset);
+    }
+    fpu_restore(0);
+    irq_restore(irq);
     /* 双证据都进 dmesg：QEMU/VMware/真机行为分歧时不用重跑就能定位 */
-    fpu_diag_line("cpuid.edx0", (uint32_t)cpuid_ok);
+    fpu_diag_line("cpuid.edx0", 1);
+    fpu_diag_line("runtime.caps", g_caps);
     fpu_diag_line("sentinel.ok", (uint32_t)sentinel_ok);
     fpu_diag_line("sentinel.ctrl", env.ctrl);
     fpu_diag_line("sentinel.status", env.status);
     /* CPUID 是架构权威：它说有就有（哨兵失败 = fninit/fnstenv 被某种
      * 方式干扰，如实记录但不停机）；它说没有才真没有。 */
-    g_fpu_ok = cpuid_ok;
-    return g_fpu_ok ? 0 : -1;
+    return 0;
 }
 
-int fpu_available(void) { return g_fpu_ok; }
+int fpu_available(void) { return (g_caps & RUNTIME_CAP_X87) != 0; }
+uint32_t fpu_capabilities(void) { return g_caps; }
+
+void fpu_save(fpu_state_t *state) {
+    if (g_caps & RUNTIME_CAP_SSE)
+        asm volatile("fxsave %0" : "=m"(*state) :: "memory");
+    else if (g_caps & RUNTIME_CAP_X87)
+        asm volatile("fnsave %0; frstor %0" : "=m"(*state) :: "memory");
+}
+
+void fpu_restore(const fpu_state_t *state) {
+    if (!state) state = &g_reset;
+    if (g_caps & RUNTIME_CAP_SSE)
+        asm volatile("fxrstor %0" :: "m"(*state) : "memory");
+    else if (g_caps & RUNTIME_CAP_X87)
+        asm volatile("frstor %0" :: "m"(*state) : "memory");
+}
 
 /*
  * 自检：精确可预期的算式，不涉及三角/超越函数（它们依赖 8087 精度
@@ -115,7 +174,7 @@ int fpu_selftest(void (*out)(const char *)) {
     if (out == 0) out = fpu_null_puts;
     int fail = 0;
 
-    if (!g_fpu_ok) { out("fpu: not present\n"); return 1; }
+    if (!fpu_available()) { out("fpu: not present\n"); return 1; }
     out("fpu self-test:\n");
 
     /* 每项：算式 / 期望值 / 描述。0.5 幂的浮点数可精确表示，

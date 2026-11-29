@@ -8,7 +8,7 @@
  */
 #include "gdt.h"
 
-#define GDT_ENTRIES 6
+#define GDT_ENTRIES 7
 
 /* GDT 项（8 字节，packed：必须按 IA-32 手册的位布局，不能让编译器插填充） */
 typedef struct {
@@ -78,6 +78,19 @@ static void gdt_set_gate(int n, uint32_t base, uint32_t limit,
     gdt[n].access    = access;
 }
 
+void gdt_set_user_tls(uint32_t base, uint32_t bytes, int elf_tls) {
+    if (elf_tls) {
+        /* i386 local-exec uses negative GS offsets (32-bit wraparound).
+         * DPL3 and the existing user PTEs still enforce access. */
+        gdt_set_gate(GDT_UTLS_SEG >> 3, base, 0xfffff, 0xf3, 0xc0);
+        return;
+    }
+    /* Keep the descriptor present even if disabled: a task may still have
+     * the selector in its saved frame. Paging keeps address zero private. */
+    gdt_set_gate(GDT_UTLS_SEG >> 3, bytes ? base : 0,
+                 bytes ? bytes - 1 : 0, 0xf3, 0x40);
+}
+
 void gdt_init(void) {
     gdt_ptr.limit = (uint16_t)(sizeof(gdt) - 1);
     gdt_ptr.base  = (uint32_t)&gdt;
@@ -93,6 +106,7 @@ void gdt_init(void) {
     /* TSS：限长 = sizeof(tss)-1，字节粒度（gran = 0x00）。
      * access 0x89 = P=1, DPL=00, S=0(系统段), type=1001(32-bit TSS available) */
     gdt_set_gate(5, (uint32_t)&tss, (uint32_t)sizeof(tss) - 1, 0x89, 0x00);
+    gdt_set_user_tls(0, 0, 0);
 
     /* TSS 内容：esp0 用专用陷入栈（见 gdt.h 注释——不能复用主栈顶 0x90000，
      * 否则 ring3 期间 IRQ 陷入会覆写 kernel_main 活跃栈帧）。

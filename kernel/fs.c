@@ -30,6 +30,7 @@
 #include "task.h"
 #include "irqflags.h"
 #include "user.h"
+#include "mem.h"
 
 /* 布局一致性编译期检查：三种目录项结构被互相强转（cmd_ls 直接拿
  * fat_dir_entry_t* / exfat_dir_entry_t* 当 fs_dir_entry_t* 用，省一份拷贝），
@@ -85,6 +86,13 @@ uint32_t fs_mount_generation(void) { return fs_generation; }
 static uint32_t fs_rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Our hybrid MBR uses these two fixed identity fields. The only volume is
+ * firmware-owned; never hand it to login/home-directory creation. */
+static int fs_cerulia_boot_media(const uint8_t sector[512]) {
+    return sector[510]==0x55 && sector[511]==0xaa &&
+           memcmp(sector+3,"CERULIA ",8)==0 && fs_rd32(sector+0x27)==0x1badb002u;
 }
 
 static void fs_fill_info(void) {
@@ -153,19 +161,16 @@ static int fat_try_mount(uint8_t drive) {
             const uint8_t *entry = sec + 446 + i * 16;
             if (entry[4] == 0) continue;
             has_part = 1;
-            uint32_t start = entry[8] | ((uint32_t)entry[9] << 8) |
-                             ((uint32_t)entry[10] << 16) | ((uint32_t)entry[11] << 24);
-            uint32_t len = entry[12] | ((uint32_t)entry[13] << 8) |
-                           ((uint32_t)entry[14] << 16) | ((uint32_t)entry[15] << 24);
-            if (start == 0 || start >= FS_PART_LBA_LIMIT || len == 0) continue;
-            int t = fat_mount(drive, start);
+            uint32_t start, len;
+            if (!ata_mbr_extent(drive, entry, &start, &len)) continue;
+            int t = fat_mount(drive, start, len);
             if (t == 12 || t == 16 || t == 32) return t;
         }
         if (has_part) return 0;   /* 有分区表但都不是 FAT：不再按 superfloppy 解析 */
     }
 
     /* 无 MBR 签名（或空分区表）：整盘 FAT 卷 */
-    int t = fat_mount(drive, 0);
+    int t = fat_mount(drive, 0, ata_capacity(drive));
     if (t == 12 || t == 16 || t == 32) return t;
     return 0;
 }
@@ -238,6 +243,13 @@ static int fs_try_ro_drives(uint8_t drive) {
 static int fs_try_drive(uint8_t drive) {
     /* 快速判存：空插槽对 IDENTIFY 无应答，避免后续读盘等满超时 */
     if (!ata_drive_present(drive)) return 0;
+    uint8_t mbr[512];
+    if(ata_read_sector(drive,0,mbr)!=0)return 0;
+    if(fs_cerulia_boot_media(mbr))return 0;
+    if (ata_logical_sector_size(drive) == 4096u && mbr[510] == 0x55 && mbr[511] == 0xaa) {
+        for (unsigned i = 0; i < 4u; ++i)
+            if (mbr[446u + 16u * i + 4u] == 0xee) return 0;  /* no GPT mount yet */
+    }
 
     /* exFAT 后端：exfat_init 自带 MBR 扫描与 superfloppy 回退 */
     exfat_set_drive(drive);
@@ -257,7 +269,7 @@ static int fs_try_drive(uint8_t drive) {
     }
 
     /* 只读文件系统：ext4 -> NTFS -> F2FS -> EROFS */
-    return fs_try_ro_drives(drive);
+    return ata_logical_sector_size(drive) == 512u && fs_try_ro_drives(drive);
 }
 
 static int fs_is_fat(void) {
@@ -388,9 +400,17 @@ void fs_set_drive(uint8_t drive) {
  * 就废。现在由 fs.c 统一解析一次，再作为参数传给每个 format。 */
 #define FS_PART_LBA_DEFAULT 1
 static uint32_t fs_volume_start(uint8_t drive) {
+    /* Legacy formatters emit a 512-byte layout; refuse before any wipe. */
+    if (ata_logical_sector_size(drive) != 512u) return 0;
     uint8_t sec[512];
-    if (ata_read_sector(drive, 0, sec) != 0) return FS_PART_LBA_DEFAULT;
+    if (ata_read_sector(drive, 0, sec) != 0 || fs_cerulia_boot_media(sec)) return 0;
     if (sec[510] != 0x55 || sec[511] != 0xAA) return FS_PART_LBA_DEFAULT;
+    /* The legacy formatters do not understand GPT or preserve an ESP.
+     * Reject rather than interpreting either table as an empty disk. */
+    for(int i=0;i<4;i++){
+        unsigned type=sec[446+i*16+4];
+        if(type==0xef || type==0xee)return 0;
+    }
     for (int i = 0; i < 4; i++) {
         const uint8_t *e = sec + 446 + i * 16;
         if (e[4] == 0) continue;
@@ -408,13 +428,15 @@ static void fs_wipe_head(uint8_t drive, uint32_t start) {
 
 static int fs_format_locked(int fs_type) {
     /* 0 号盘是引导盘：拒绝格式化，防止把启动镜像抹掉 */
-    if (fs_preferred_drive == 0) return -1;
+    if (fs_preferred_drive == 0 ||
+        (fs_type_cur!=FS_NONE && fs_drive_cur!=fs_preferred_drive)) return -1;
     if (fs_type != FS_EXFAT && fs_type != FS_FAT12 && fs_type != FS_FAT16 &&
         fs_type != FS_FAT32 && fs_type != FS_EXT4 && fs_type != FS_NTFS &&
         fs_type != FS_F2FS && fs_type != FS_REFS) return -1;
 
     /* 卷起点只在这里解析一次，清签名与写元数据共用同一个值 */
     uint32_t start = fs_volume_start(fs_preferred_drive);
+    if(!start)return -1;
     fs_generation++;
     fs_type_cur = FS_NONE;         /* 即使格式化中途失败，旧卷也不再可用 */
     fs_wipe_head(fs_preferred_drive, start);   /* 旧签名不清，重启会挂回旧 FS */
@@ -886,6 +908,19 @@ int fs_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
         if (fs_ro_abs(full, abs, sizeof(abs)) != 0) return -1;
         return ro_read_file(abs, buffer, max_size);
     }
+    return -1;
+}
+
+int fs_has_file_sink(void) {
+    return fs_type_cur == FS_EXFAT || fs_is_fat();
+}
+
+int fs_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx) {
+    char full[256];
+    if (fs_resolve_path(name, full, sizeof(full)) != 0) return -1;
+    if (fs_check_read(full) != 0) return -2;
+    if (fs_type_cur == FS_EXFAT) return exfat_read_file_into(full, max_size, sink, ctx);
+    if (fs_is_fat()) return fat_read_file_into(full, max_size, sink, ctx);
     return -1;
 }
 

@@ -184,6 +184,7 @@ static void cmd_reboot(const char *args);
 static void cmd_crash(const char *args);
 static const char *parse_token(const char *args, char *out, int max);
 static void cmd_shutdown(const char *args);
+static void cmd_sync(const char *args);
 static void cmd_meminfo(const char *args);
 static void cmd_stack(const char *args);
 static void cmd_cpuid(const char *args);
@@ -297,8 +298,9 @@ static void shell_bg_register(const char *name, int pid) {
     j->reaped = 0;
     j->job_id = g_bg_next_id++;
     j->pid    = pid;
-    for (int k = 0; k < 63 && name[k]; k++) j->name[k] = name[k];
-    j->name[63] = '\0';
+    int k = 0;
+    for (; k < 63 && name[k]; k++) j->name[k] = name[k];
+    j->name[k] = '\0';
 
     terminal_writestring("[");
     ezos_console_print_dec((uint32_t)j->job_id);
@@ -309,7 +311,7 @@ static void shell_bg_register(const char *name, int pid) {
 
 /* 非阻塞收割：遍历后台任务，已退出的用 WNOHANG 收走并打印 `[n] done`。
  * 在每次打印提示符前调用，保证 ZOMBIE 不长期占用进程槽。 */
-static void shell_reap_bg(void) {
+void shell_reap_background(void) {
     for (int i = 0; i < MAX_BG_JOBS; i++) {
         bg_job_t *j = &g_bg_jobs[i];
         if (!j->used || j->reaped) continue;
@@ -323,6 +325,15 @@ static void shell_reap_bg(void) {
         /* code == -2 仍在运行；-1 表示该 pid 已由别处收走（理论上不会，
          * 因为后台子进程只由本函数收割），这里忽略即可。 */
     }
+}
+
+int shell_launch_background(const char *name, const char *path, const char *args) {
+    if (shell_bg_count_live() >= 7) return -6;
+    int pid;
+    int rc = exec_file_bg(path, args, &pid);
+    if (rc < 0) return rc;
+    shell_bg_register(name, pid);
+    return pid;
 }
 
 /* `jobs` 内置命令：列出后台任务 */
@@ -398,20 +409,17 @@ static int shell_try_exec_file(const char *cmd, char *args, int bg) {
     const char *target = from_sysvol ? svpath : fname;
 
     if (bg) {
-        /* 上限保护：并发后台任务数受 MAX_TASKS=8 约束，超限报错不 panic */
-        if (shell_bg_count_live() >= 7) {
+        int rc = shell_launch_background(fname, target, args);
+        if (rc == -6) {
             terminal_writestring("background job limit reached\n");
             return 1;
         }
-        int pid = 0;
-        int rc = exec_file_bg(target, args, &pid);
         if (rc < 0) {
             terminal_writestring("background launch failed: ");
             terminal_writestring(target);
             terminal_writestring("\n");
             return 1;
         }
-        shell_bg_register(fname, pid);
     } else {
         const char *why = 0;
         int rc = exec_file(target, args, &why);
@@ -438,6 +446,7 @@ static const command_t commands[] = {
     {"date",     cmd_date},
     {"reboot",   cmd_reboot},
     {"shutdown", cmd_shutdown},
+    {"sync",     cmd_sync},
     {"crash",    cmd_crash},
     {"meminfo",  cmd_meminfo},
     {"cpuid",    cmd_cpuid},
@@ -1209,7 +1218,7 @@ void shell_run(void) {
             cmd_pos = 0;
             cursor = 0;
             history_index = -1;
-            shell_reap_bg();              /* 回提示符前非阻塞收割已退出的后台任务 */
+            shell_reap_background();      /* 回提示符前非阻塞收割已退出的后台任务 */
             /* 命令输出不以换行结尾时（被截断的输出、printf 类），提示符会
              * 接在同一行的尾巴上。补一个换行，提示符才总在行首。 */
             if (terminal_get_column() != 0) terminal_putchar('\n');
@@ -1319,7 +1328,8 @@ static void cmd_help(const char *args) {
     help_line("  time       - show current time\n");
     help_line("  date       - show current date\n");
     help_line("  reboot     - reboot system\n");
-    help_line("  shutdown   - shutdown (QEMU exits)\n");
+    help_line("  shutdown   - flush storage and power off\n");
+    help_line("  sync       - flush completed disk writes\n");
     help_line("  meminfo    - show memory info\n");
     help_line("  cpuid      - show CPU vendor\n");
     help_line("  readdisk [drive] <lba> - read and hexdump disk sector\n");
@@ -1522,17 +1532,49 @@ static void cmd_crash(const char *args) {
     terminal_writestring("no fault raised?\n");
 }
 
-void system_reboot(void) {
-    terminal_writestring("Rebooting...\n");
-    for (int i = 0; i < 100000; i++) asm volatile("nop");
-    outb(0x64, 0xFE);
-    asm volatile("int3");
+static int sync_pending(void) {
+    uint8_t drive=0;
+    if(ata_sync_pending(&drive)==0)return 0;
+    terminal_writestring("Storage sync failed on drive ");
+    print_dec(drive);
+    terminal_writestring(".\n");
+    return -1;
 }
 
-void system_shutdown(void) {
-    terminal_writestring("Shutting down...\n");
-    acpi_shutdown();   /* ACPI ready 走真实 PM1a_CNT；否则回退 QEMU 0x604 */
+static void cmd_sync(const char *args) {
+    (void)args;
+    fs_operation_lock();
+    if(sync_pending()==0)terminal_writestring("Storage sync complete.\n");
+    fs_operation_unlock();
 }
+
+static void system_power(int reboot) {
+    /* Do not drop user-space buffers or an open descriptor's write-back.
+     * Keep filesystem operations serialized all the way to the transition. */
+    if(user_session_busy()){
+        terminal_writestring("Power operation cancelled: close running programs first.\n");
+        return;
+    }
+    fs_operation_lock();
+    if(sync_pending()!=0){
+        fs_operation_unlock();
+        terminal_writestring("Power operation cancelled; retry sync before switching off.\n");
+        return;
+    }
+    if(reboot){
+        terminal_writestring("Rebooting...\n");
+        acpi_reboot();
+        keyboard_try_reboot();
+    } else {
+        terminal_writestring("Shutting down...\n");
+        acpi_shutdown();
+    }
+    fs_operation_unlock();
+    terminal_writestring("Firmware did not complete the power operation.\n");
+}
+
+void system_reboot(void) { system_power(1); }
+void system_shutdown(void) { system_power(0); }
 
 static void cmd_shutdown(const char *args) {
     (void)args;
@@ -2165,7 +2207,7 @@ static int new_password(char password[AUTH_MAX_PASSWORD + 1]) {
 }
 
 static int session_idle(void) {
-    shell_reap_bg();
+    shell_reap_background();
     if (!user_session_busy()) return 1;
     terminal_writestring("Stop or wait for running programs before changing session.\n");
     return 0;
@@ -2414,7 +2456,7 @@ static void cmd_setdrive(const char *args) {
         return;
     }
     fs_set_drive((uint8_t)drive);
-    if (fs_init() == 0) {
+    if (fs_init() == 0 && fs_get_info()->drive == (uint8_t)drive) {
         terminal_writestring("FS drive set to ");
         print_dec(drive);
         terminal_writestring(" (");

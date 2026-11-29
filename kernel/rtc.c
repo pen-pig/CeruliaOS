@@ -47,6 +47,7 @@ static uint8_t  g_ok;                 /* CMOS 可用且读数合法 */
 static uint32_t g_base_tick;          /* 快照时刻的 g_pit_ticks */
 static uint32_t g_base_sec;           /* 快照时刻的"当天已过秒数" */
 static uint32_t g_base_day;           /* 快照时刻距 1970-01-01 的天数 */
+static uint64_t g_epoch_ms, g_epoch_tick;
 
 /* ------------------------------------------------------------------
  * 原始寄存器读取
@@ -169,9 +170,14 @@ void rtc_init(void) {
 
     /* UTC -> 本地时间（+RTC_TZ_HOURS 可能跨日，统一换算成"天数+当天秒数"） */
     uint32_t sod = hr * 3600u + min * 60u + sec;
-    sod += (uint32_t)RTC_TZ_HOURS * 3600u;
     uint32_t d = ymd_to_days(year, mon, day);
     if (d == 0) return;                            /* 非法日期 */
+    int64_t epoch_sec = (int64_t)d * 86400 + sod -
+                        (int64_t)RTC_CMOS_UTC_OFFSET_MINUTES * 60;
+    if (epoch_sec < 0) return;
+    g_epoch_ms = (uint64_t)epoch_sec * 1000u;
+    g_epoch_tick = pit_monotonic_ms();
+    sod += (uint32_t)RTC_TZ_HOURS * 3600u;
     while (sod >= 86400u) { sod -= 86400u; d++; }
 
     g_base_day  = d;
@@ -208,6 +214,12 @@ int rtc_unix(uint32_t *out) {
     uint32_t ms = g_pit_ticks - g_base_tick;
     uint32_t total = g_base_sec + ms / 1000u;
     *out = g_base_day * 86400u + total;
+    return 0;
+}
+
+int rtc_epoch_ms(uint64_t *out) {
+    if (!g_ok || !out) return -1;
+    *out = g_epoch_ms + (pit_monotonic_ms() - g_epoch_tick);
     return 0;
 }
 

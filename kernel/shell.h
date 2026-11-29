@@ -5,9 +5,11 @@
 
 void shell_run(void);
 int shell_exec_line(const char *line);  /* desktop terminal command */
+int shell_launch_background(const char *name, const char *path, const char *args);
+void shell_reap_background(void);
 void shell_forget_session(void);       /* clear command state without drawing */
-void system_reboot(void);        // 触发整机重启（8042 复位）
-void system_shutdown(void);      // 触发整机关机（ACPI/QEMU）
+void system_reboot(void);        // 同步存储后走 ACPI；旧机器可回退到 8042
+void system_shutdown(void);      // 同步存储后走 ACPI S5
 void cmd_hex(const char *args);
 void cmd_rand(const char *args);
 void cmd_guess(const char *args);

@@ -16,6 +16,7 @@
 #include "port.h"
 #include "fsck.h"
 #include "kmalloc.h"
+#include "mem.h"
 #include "rtc.h"
 
 #define ATTR_READONLY  0x01
@@ -247,8 +248,12 @@ int fat_probe(const uint8_t *bs) {
     uint32_t clusters = (total - first_data) / spc;
     if (clusters < 2) return 0;
 
-    if (clusters < 4085) return 12;
-    if (clusters < 65525) return 16;
+    uint32_t bits = clusters < 4085u ? 12u : clusters < 65525u ? 16u : 32u;
+    /* A short FAT must not turn a cluster update into a write outside
+     * the table (or an overflowing byte offset on a large FAT32 volume). */
+    if (clusters > 0x0ffffff5u ||
+        ((uint64_t)clusters + 2u) * bits > (uint64_t)fat_size * bps * 8u) return 0;
+    if (bits != 32u) return (int)bits;
     /* FAT32 必要字段：root_entries=0、fat_size16=0、根簇合法 */
     if (root_entries != 0 || fat_size16 != 0) return 0;
     uint32_t root_cluster = bs[44] | ((uint32_t)bs[45] << 8) | ((uint32_t)bs[46] << 16) | ((uint32_t)bs[47] << 24);
@@ -256,7 +261,7 @@ int fat_probe(const uint8_t *bs) {
     return 32;
 }
 
-int fat_mount(uint8_t drive, uint32_t part_start) {
+int fat_mount(uint8_t drive, uint32_t part_start, uint32_t extent) {
     static uint8_t bs[FAT_MAX_BPS];
     fat_type = 0;
     fat_drive = drive;
@@ -266,6 +271,8 @@ int fat_mount(uint8_t drive, uint32_t part_start) {
     if (ata_read_sector(drive, part_start, bs) != 0) return 0;
     uint32_t bps = bs[11] | ((uint32_t)bs[12] << 8);
     if (bps != 512 && bps != 1024 && bps != 2048 && bps != 4096) return 0;
+    if (ata_logical_sector_size(drive) == 4096u && bps != 4096u) return 0;
+    if (bps / 512u > extent) return 0;
     if (bps > 512 &&
         ata_read_sectors(drive, part_start + 1, bps / 512 - 1, bs + 512) != 0)
         return 0;
@@ -281,7 +288,7 @@ int fat_mount(uint8_t drive, uint32_t part_start) {
     fi.total_sectors = bs[19] | ((uint32_t)bs[20] << 8);
     if (fi.total_sectors == 0)
         fi.total_sectors = bs[32] | ((uint32_t)bs[33] << 8) | ((uint32_t)bs[34] << 16) | ((uint32_t)bs[35] << 24);
-    if ((uint64_t)part_start + (uint64_t)fi.total_sectors * (bps / 512u) > (1ull << 32))
+    if ((uint64_t)fi.total_sectors * (bps / 512u) > extent)
         return 0;
     uint32_t fat_size16 = bs[22] | ((uint32_t)bs[23] << 8);
     fi.fat_sectors = fat_size16 ? fat_size16 :
@@ -517,7 +524,7 @@ int fat_format(uint8_t drive, int want_type, uint32_t part_start) {
     }
 
     /* 6. Mount the freshly formatted volume (also resets cwd state) */
-    if (fat_mount(drive, part_start) != want_type) return -1;
+    if (fat_mount(drive, part_start, total) != want_type) return -1;
     return want_type;
 }
 
@@ -1109,8 +1116,8 @@ static int fat_free_chain(uint32_t first) {
 
 /* ============ 文件读取 ============ */
 
-int fat_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
-    if (!fat_type) return -1;
+int fat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx) {
+    if (!fat_type || !sink) return -1;
     uint32_t dir = 0;
     char leaf[128];
     if (fat_resolve_leaf(name, &dir, leaf, sizeof(leaf)) != 0) return -1;
@@ -1130,7 +1137,7 @@ int fat_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
         uint32_t to_copy = de.size - bytes_read;
         if (to_copy > cluster_size) to_copy = cluster_size;
         if (to_copy > max_size - bytes_read) to_copy = max_size - bytes_read;
-        for (uint32_t i = 0; i < to_copy; i++) buffer[bytes_read + i] = io_scratch[i];
+        if (sink(ctx, bytes_read, io_scratch, to_copy) != 0) return -1;
         bytes_read += to_copy;
         if (bytes_read >= de.size || bytes_read >= max_size) break;
         cur = fat_entry_get(cur);
@@ -1138,6 +1145,15 @@ int fat_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
         steps++;
     }
     return (int)bytes_read;
+}
+
+static int fat_linear_sink(void *ctx, uint32_t off, const uint8_t *data, uint32_t size) {
+    memcpy((uint8_t *)ctx + off, data, size);
+    return 0;
+}
+
+int fat_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
+    return fat_read_file_into(name, max_size, fat_linear_sink, buffer);
 }
 
 uint32_t fat_get_file_size(const char *name) {

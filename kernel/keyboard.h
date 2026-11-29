@@ -24,6 +24,7 @@
 #define KEY_ALT_TAB -19   /* Alt+Tab 组合键：窗口切换（gw_handle_key 消费） */
 
 int keyboard_init(void);     /* 0: PS/2 controller configured; -1: absent/unresponsive */
+void keyboard_try_reboot(void);
 void keyboard_enable_serial_rescue(void);
 void keyboard_discard_boot_input(void);
 void keyboard_handler(void);

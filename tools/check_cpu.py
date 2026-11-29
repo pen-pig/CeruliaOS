@@ -2,9 +2,9 @@
 # -*- coding: utf-8 -*-
 """check_cpu.py - 非 C 语言产物里的 CPU 指令集闸门。
 
-内核只初始化 x87（kernel/fpu.c 的 fninit），**从不设 CR4.OSFXSR，
-也不保存任何 SSE 上下文**——任务切换保存的是通用寄存器 + FPU 环境，
-不含 XMM0-15。所以内核代码里出现任何 SSE/SSE2 指令就是必然 #UD。
+内核会在支持的 CPU 上为原生用户程序保存 XMM/MXCSR，但内核、共享启动组件和
+内置 WebJS 仍必须兼容没有 SSE 的 i686，以及在 FPU 初始化之前执行的路径。
+不要因为新 CPU 可以运行 SSE 就放宽这些产物的基线。
 
 这不是理论风险，是实测踩过的坑：Zig 侧 `levenshtein_zig` 里一个
 `[25]u16 = undefined` 的数组清零，被 baseline 档编成 6 条 movdqa，
@@ -151,7 +151,7 @@ def main():
         print("  %s %s" % ("FAIL" if require_all else "SKIP", s))
 
     if bad:
-        print("check_cpu: FAIL（内核不开 CR4.OSFXSR、不保存 XMM，这些指令必然 #UD）")
+        print("check_cpu: FAIL（共享产物不能假定 CPU 有 SSE 或 FPU 已初始化）")
         return 1
     if require_all and skipped:
         return 1

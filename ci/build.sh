@@ -19,7 +19,7 @@
 # 注解（注解通过 check-runs API 公开可读）。同理工具链版本走 `::notice::`。
 #
 # 用法: bash ci/build.sh
-# 产物: os-image.bin
+# 产物: os-image.bin（BIOS）、usb-image.bin（BIOS/IA32 UEFI/x64 UEFI）
 # ============================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -212,6 +212,8 @@ if ! "$LD" $LDFLAGS -o kernel_raw.bin "${LINK_OBJS[@]}" > ci-ld.log 2>&1; then
 fi
 echo "[ci] ASSEMBLE kernel.bin + os-image.bin (dynamic size)"
 "$PYTHON" tools/make_image.py boot/boot.bin boot/stage2.bin kernel_raw.bin kernel.bin os-image.bin
+"$ASM" -f bin boot/mbr_usb.asm -o boot/mbr_usb.bin
+"$PYTHON" tools/make_usb_image.py --require-x64
 
 SZ=$(stat -c%s os-image.bin)
 echo "[ci] BUILD OK: os-image.bin ($SZ bytes)"

@@ -5,8 +5,8 @@
  * 空闲物理内存"的能力。步骤 5 的 ELF 加载要为每个段分配物理页，步骤 6 的
  * 进程创建/退出还要能回收——所以先补上页帧管理。
  *
- * 设计：位图（1 bit / 4KB 页）。管理区 0x02A00000-0x03000000（42–48 MiB，
- * 6MB = 1536 页），位图本身 192 字节，放在 .bss（不占镜像）。
+ * 两张位图：固件准入与动态分配。42–48 MiB 是旧 BIOS 的兼容池；
+ * 64–256 MiB 只在固件完整证明为 RAM 且内核已经映射时启用。
  *
  * 范围选择依据（与 gdt.h 的布局注释一致）：
  *   2MB 页表池 | 3MB pagetest scratch | 4-8MB 用户虚拟空间（映射到本池）
@@ -25,7 +25,9 @@
 
 /* 42–48 MiB: keep off the OVMF SMM firmware's low ACPI NVS. */
 #define PMM_POOL_START  0x02A00000u
-#define PMM_POOL_END    0x03000000u
+#define PMM_LEGACY_END  0x03000000u
+#define PMM_EXT_START   0x04000000u /* leave the ACPI aperture and 48–64 MiB gap alone */
+#define PMM_POOL_END    0x10000000u
 #define PMM_POOL_PAGES  ((PMM_POOL_END - PMM_POOL_START) / PMM_PAGE_SIZE)
 
 /* 初始化（kernel.c 在 paging_init 之后调用一次） */
@@ -36,8 +38,26 @@ void pmm_init(void);
  * 上一任使用者的内核数据，这是经典的内核信息泄漏漏洞），必须自己清零。 */
 uint32_t pmm_alloc_page(void);
 
-/* 分配 n 个**连续**物理页（ELF 段需要连续以便 memcpy），失败返回 0 */
+/* 分配 n 个连续物理页（用于仍要求连续内存的调用方），失败返回 0 */
 uint32_t pmm_alloc_pages(uint32_t n);
+
+/* Allocate n independent frames, sorted by physical address within the batch.
+ * out is a kernel buffer of n entries. Failure leaves the pool unchanged. */
+int pmm_alloc_scatter(uint32_t *out, uint32_t n);
+
+/* Ordered, kernel-owned scatter frames. Metadata lives on PMM pages too.
+ * Each returned data frame is zeroed or is a private copy of source. */
+typedef struct pmm_frames {
+    struct pmm_frames *next;
+    uint32_t count;
+    uint32_t phys[PMM_PAGE_SIZE / sizeof(uint32_t) - 2u];
+} pmm_frames_t;
+
+pmm_frames_t *pmm_frames_alloc(uint32_t pages, const pmm_frames_t *source);
+void pmm_frames_release(pmm_frames_t *frames);
+uint32_t pmm_frames_phys_at(const pmm_frames_t *frames, uint32_t index);
+int pmm_frames_read(const pmm_frames_t *frames, uint32_t offset, void *dst, uint32_t size);
+int pmm_frames_write(const pmm_frames_t *frames, uint32_t offset, const void *src, uint32_t size);
 
 /* 释放（n 必须与分配时一致；越界/重复释放会被拦下并返回 -1） */
 int pmm_free_page(uint32_t phys);
@@ -54,13 +74,9 @@ uint32_t pmm_free_count(void);
 typedef void (*pmm_puts_fn)(const char *s);
 int pmm_selftest(pmm_puts_fn out);
 
-/* U3: apply the UEFI memory map handed off by the loader (header 0x5020 +
- * descriptors 0x5100): mark firmware-occupied pages inside the 10-16MB
- * pool as allocated. Reusable types: EfiConventionalMemory(7) plus the
- * post-ExitBootServices OS-owned range 1-4 (Loader/BootServices code+data
- * - OVMF's DXE heap is type 4). Returns number of newly marked pages;
- * *usable_kb (nullable) receives the total reusable size in KB.
- * Non-UEFI boots return 0. */
+/* Boot only, before allocating pages. A missing BIOS handoff retains the
+ * legacy pool. An old or incomplete UEFI handoff cannot enable high RAM. */
+int pmm_apply_bios_map(void);
 int pmm_apply_uefi_map(uint32_t *usable_kb);
 
 #endif

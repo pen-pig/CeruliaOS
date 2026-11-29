@@ -10,6 +10,7 @@
  *   0x18  用户代码  DPL=3  0xFA      -> ring3 选择子 0x1B
  *   0x20  用户数据  DPL=3  0xF2      -> ring3 选择子 0x23
  *   0x28  TSS       DPL=0  0x89      -> ltr 用 0x28（RPL 必须为 0）
+ *   0x30  per-task user TLS           -> GS selector 0x33
  *
  * TSS 的作用只有一个：提供 ring0 栈（esp0/ss0）。ring3 执行 int 0x80 或
  * 收到中断时，CPU 从这里取 esp0 切换栈——没有它就没法安全地从用户态陷入内核。
@@ -25,6 +26,7 @@
 #define GDT_UCODE_SEG   0x18u
 #define GDT_UDATA_SEG   0x20u
 #define GDT_TSS_SEG     0x28u
+#define GDT_UTLS_SEG    0x30u
 
 /* gdt.c 的 tss.ss0 用主内核数据段；本别名仅用于强调"陷入栈也是内核数据段"。
  * （与 GDT_KDATA_SEG 同值 0x10，避免两处不同值引起误解。） */
@@ -34,6 +36,7 @@
  * 否则 CPL 与 RPL 不匹配会直接 #GP。 */
 #define SEL_UCODE       (GDT_UCODE_SEG | 3u)     /* 0x1B */
 #define SEL_UDATA       (GDT_UDATA_SEG | 3u)     /* 0x23 */
+#define SEL_UTLS        (GDT_UTLS_SEG | 3u)      /* 0x33 */
 
 /* 内核栈：TSS.esp0 指向这里。与 kernel_entry.asm / boot.asm 的 esp 初值一致。 */
 #define GDT_KERNEL_STACK 0x200000u
@@ -62,5 +65,7 @@ void gdt_init(void);
 
 /* 更新 TSS.esp0（将来有进程后，每次任务切换都要改） */
 void tss_set_kernel_stack(uint32_t esp0);
+/* Caller has interrupts disabled. Zero bytes installs a harmless empty window. */
+void gdt_set_user_tls(uint32_t base, uint32_t bytes, int elf_tls);
 
 #endif

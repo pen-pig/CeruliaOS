@@ -23,6 +23,7 @@
  */
 #include "pci.h"
 #include "port.h"
+#include "irqflags.h"
 
 #define PCI_CONFIG_ADDRESS 0x0CF8u
 #define PCI_CONFIG_DATA    0x0CFCu
@@ -38,20 +39,34 @@ static uint32_t pci_make_addr(uint8_t bus, uint8_t dev, uint8_t func,
 }
 
 uint32_t pci_read_dword(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {
+    uint32_t irq = irq_save_disable();
     outl(PCI_CONFIG_ADDRESS, pci_make_addr(bus, dev, func, offset));
-    return inl(PCI_CONFIG_DATA);
+    uint32_t v = inl(PCI_CONFIG_DATA);
+    irq_restore(irq);
+    return v;
 }
 
 void pci_write_dword(uint8_t bus, uint8_t dev, uint8_t func,
                      uint8_t offset, uint32_t value) {
+    uint32_t irq = irq_save_disable();
     outl(PCI_CONFIG_ADDRESS, pci_make_addr(bus, dev, func, offset));
     outl(PCI_CONFIG_DATA, value);
+    irq_restore(irq);
 }
 
 uint16_t pci_read_word(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {
     uint32_t d = pci_read_dword(bus, dev, func, offset & 0xFCu);
     /* 低位半字（offset%4==0）或高位半字（offset%4==2） */
     return (uint16_t)((offset & 0x2u) ? (d >> 16) : (d & 0xFFFFu));
+}
+
+void pci_write_word(uint8_t bus, uint8_t dev, uint8_t func,
+                    uint8_t offset, uint16_t value) {
+    uint32_t irq = irq_save_disable();
+    outl(PCI_CONFIG_ADDRESS, pci_make_addr(bus, dev, func, offset));
+    /* Do not echo the adjacent W1C STATUS bits when changing COMMAND. */
+    outw(PCI_CONFIG_DATA + (offset & 2u), value);
+    irq_restore(irq);
 }
 
 uint8_t pci_read_byte(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset) {

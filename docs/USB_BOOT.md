@@ -10,12 +10,23 @@
 
 ### 首次真机验收：能启动，不等于能保存
 
-1. 用备用机器或断开日用系统盘。只接启动介质，以及一块**已备份、预先准备好的 exFAT 测试盘**。不要把 EFI 启动分区当作个人数据盘。下述验证不需要执行 `format`。
+1. 用备用机器或断开日用系统盘。只接启动介质，以及一块**已备份、预先准备好的 exFAT 测试盘**。两根 U 盘可同时直插 xHCI 端口；数据盘须支持 BOT 与 512 字节逻辑扇区。内核不会把自己的混合启动盘或其 ESP 当作个人数据盘。下述验证不需要执行 `format`。
 2. 记录机型、BIOS/UEFI 模式、存储接口，以及启动时 `FS: filesystem ready` 后的卷类型。以 `user` 登录，确认提示符是 `[user:/home/user] >`。如果停在 `/system` 或提示没有数据卷，先只验证 `ver` 能工作，不要在不确定盘号时尝试格式化。
 3. 在用户目录挑一个**不存在**的文件名，例如 `write trial01.txt first`，再用 `write trial01.txt second` 覆盖。两次都应报告写入成功。`cat trial01.txt` 应只读出 `second`。
-4. 正常关机，重新开机、用同一账户登录，再读一次。读到 `second` 才算该机型的保存验收通过。记录失败发生在哪一步；开机没识别出数据卷时，系统不会替你格式化。
+4. 执行 `sync`（应提示 `Storage sync complete.`），再用 `shutdown`，重新开机后用同一账户登录并读回。读到 `second` 才算该机型的保存验收通过。若报告某盘同步失败，先保留现场并排查供电、连接或磁盘支持，不要直接拔盘。开机没识别出数据卷时，系统不会替你格式化。
 
 在开发机可先运行 `python tests/test_autofmt.py`（空盘和未知盘不被改写、手动初始化后冷启动读回）以及 `python tests/test_save_exfat.py`（空间不足时覆盖失败，旧文件仍在）。两项使用临时虚拟数据盘，不能替代上述真机验证。
+
+`python tests/test_xhci_storage.py --image usb-image.bin --logs temp/xhci-storage` 从 xHCI U 盘启动，再用第二块 xHCI exFAT 测试盘创建、覆盖并冷启动读回；还检查 FAT16、4Kn（拒绝识别）、拔盘后 I/O 失败且 shell 可用、启动盘格式化保护。回归走 [xHCI](https://cdrdv2-public.intel.com/625472/625472_xHCI_Rev1_2b.pdf) 与 [USB BOT](https://www.usb.org/sites/default/files/usbmassbulk_10.pdf) 协议，不借用宿主盘或文件服务。
+
+关机和重启前会同步本次开机写过、尚未确认清空缓存的盘。若设备拒绝同步或已拔出，会取消电源操作并提示盘号；`sync` 可以单独重试。它只保障已交给块层的写入，不会代替编辑器保存，也不是文件系统日志或突然断电保护。QEMU 的电源和缓存回归入口：`python tests/test_storage_power.py --bios-image os-image.bin --usb-image usb-image.bin --logs temp/storage-power`。
+
+### NVMe：检查固件分配的地址
+
+- 内核使用固件分配的 NVMe BAR0，不重写 PCI 地址。低于 4 GiB 的 BAR 仍可在无 PAE 的 CPU 上使用；更高的 BAR 通过临时 PAE 窗口访问，要求 CPU 支持 PAE 且其物理地址宽度覆盖该地址。
+- 从 U 盘启动后查 `dmesg`：`NVME: … bar=0x… via PAE` 表示选用了高位窗口，随后还要看到 `NVME: ns0 … ready` 才算识别成功。`BAR0 aperture unavailable` 表示寄存器不可映射，驱动会跳过该设备。
+- 支持一个 NVMe 控制器下无额外元数据的 512 字节或 4096 字节逻辑扇区命名空间；`lbads=12` 表示原生 4Kn。4Kn 可使用预先准备的 MBR 或整盘 exFAT/FAT 数据卷，卷的扇区大小也必须是 4096 字节；exFAT 仍要求簇不大于 8 KiB。暂不挂载 4Kn GPT，也不在系统内格式化 4Kn 盘。请用有备份的专用测试盘验收，不要写入日用系统盘。
+- QEMU 用例 `--profile nvme-high` 用 QMP 核对固件实际分配了 4 GiB 以上的 BAR，再验证读写、同步故障与重试；另有无 PAE 的 BIOS 用例。`nvme-4kn` 和 `nvme-4kn-fat` 验证真 4096 字节逻辑块的读写、重启及离线镜像读回；`nvme-4kn-invalid` 检查异常分区和格式化请求不会改盘。实体机仍需单独验收。
 
 日常保存另有三组可独立运行的 QEMU 回归：
 
@@ -51,7 +62,7 @@ python tools\make_usb_boot.py --write --disk 2     :: 真的写盘（要手打�
 - UHCI/OHCI 保留一层 USB 2.0 Hub 键鼠；xHCI 支持级联 Hub，已实测两层 USB 2.0 Hub 下的键鼠和拔插内层 Hub。SuperSpeed Hub 已覆盖合成设备的描述符、深度和端口控制，尚未验证其下游真实键鼠数据。仅处理扩展坞的 USB 输入，不包含其网卡、音频、视频或 Thunderbolt 功能。
 - 多把 USB 键盘、多只 USB 鼠标可以同时输入。USB 键盘共享锁定键和修饰键状态，每把独立处理按下、释放和连发。鼠标按键按设备合并，拔掉一只不会放开另一只仍按住的按钮。Boot 键盘支持 Caps Lock / Num Lock 指示灯。报告模式支持八字节键盘、单键盘用法范围的 NKRO 位图、带 Report ID 的 16 位相对鼠标、滚轮和绝对定位 USB tablet。非 Boot 键盘不猜测 LED 布局，不支持任意厂商私有报文、I²C 触控板。
 - 在真机上，优先用普通有线 USB 键鼠或有标准 Boot HID 的无线接收器。启动排查时优先直插主板 USB 口；如果直插能用而扩展坞不能用，先绕开扩展坞。若键盘在 BIOS 能用但进系统不能用，请保留 COM1 的控制器探测与固件交接日志，不要把 BIOS 的响应当作内核驱动已工作。
-- EHCI Hub 使用默认单转换器配置，只服务键鼠，不登记 Hub 下的存储；每个转换器每帧只安排两个小型中断端点传输。没有配套控制器或转换器时，EHCI 不能直接访问低速/全速设备。OHCI/xHCI U 盘内核访问不在当前范围。QEMU 运行验证不等同于实体机验证。
+- EHCI Hub 使用默认单转换器配置，只服务键鼠，不登记 Hub 下的存储；每个转换器每帧只安排两个小型中断端点传输。没有配套控制器或转换器时，EHCI 不能直接访问低速/全速设备。xHCI 支持开机时直插的 USB 存储，OHCI、Hub 下存储、UAS、4Kn 与拔出后重新认领数据盘暂不支持。拔出的 xHCI 存储盘号本次开机不复用。QEMU 运行验证不等同于实体机验证。
 - 用 `python tests/test_usb_composite.py` 验证合成的三接口无线接收器（键盘、鼠标、多媒体）和换插；xHCI 与 `--ehci` 使用大配置描述符，`--uhci` 使用紧凑配置，`--ohci` 使用低速设备。用 `python tests/test_usb_input_platforms.py` 验证传统 BIOS / IA32 UEFI，不使用 PS/2 代替 USB 输入。
 - 用 `python tests/test_usb_ohci.py` 验证 x64 UEFI 下 OHCI 键鼠，`--split-controllers` 验证两颗控制器，`--cold` 验证在空控制器上首次热插，`--companion` 验证 EHCI 转交及热插拔。Hub 和键盘灯分别跑 `python tests/test_usb_hub_hid.py --ohci` 与 `python tests/test_usb_keyboard_leds.py --ohci`。
 - 用 `python tests/test_usb_ehci_hid.py` 验证 x64 UEFI 下无配套控制器、无 PS/2 的直连高速 EHCI 键鼠；`--cold` 验证系统启动后首次插入，`--storage` 验证键盘重插前后同控制器上的存储可读，`python tests/test_usb_keyboard_leds.py --ehci` 验证键盘灯。
@@ -106,14 +117,14 @@ os-image.bin = boot/boot.bin   (512 字节，引导扇区)
 
 ### UEFI 现在也能启动了
 
-`usb-image.bin` 的 LBA2048 起是一个合规的 FAT32 ESP（卷标 `Cerulia ESP`），
+`usb-image.bin` 的布局由构建器确定；当前 FAT32 ESP 从 LBA16384 开始，
 里面有 `EFI/BOOT/BOOTIA32.EFI`（PE32）、`EFI/BOOT/BOOTX64.EFI`（PE32+）与
 `EFI/KERNEL.BIN`。固件按标准流程走：分区表 -> 认到 EFI 系统分区 ->
 与固件架构匹配的 EFI 加载器 -> 读 `KERNEL.BIN` 进内存 -> 跳转。
 
 所以：
 
-- **UEFI 模式（关 CSM）**：可以启动，前提是固件认 32 位 PE（多数近年主板都认）。
+- **UEFI 模式（关 CSM）**：固件加载与自身架构相符的 IA32 或 x64 EFI 程序；两者启动同一个 i686 内核。
 - **Secure Boot 必须关**：我们的引导器没有签名，Secure Boot 会拦下未签名的 PE。
 - **legacy 模式（开 CSM）**：走 LBA0 的 MBR 链式引导，同样通。
 
@@ -147,11 +158,10 @@ pad 的镜像做 E2E。
 ### 引导之后：内核自己就是 U 盘的主人（H1c 已完成）
 
 BIOS 的 INT 13h 仿真只活在实模式——内核一进保护模式那条通路就没了。
-Cerulia 内核现在自带 **USB Mass Storage 驱动（BOT + SCSI 子集）**：
+Cerulia 内核自带 **USB Mass Storage 驱动（BOT + SCSI 子集）**：
 - 启动时自动认领 U 盘：`USB-MSC: unit0 ... sectors=... blksize=512 ready`
-- U 盘注册成块设备 **drive 12 起**（IDE 0-3、AHCI 4-11 之后），
-  shell 里 `setdrive 12` 即可挂 U 盘上的文件系统、`ls`/`cat`/`write` 全通。
-- 也就是说：**从这块 U 盘启动，读写还是这块 U 盘**，引导盘即数据盘。
+- U 盘注册为 **drive 12 起**，但盘号取决于枚举顺序。单独的数据 U 盘可用 `ls`、`cat`、`write`；例如第一根为启动盘时，第二根通常是 `setdrive 13`。
+- **混合启动 U 盘与数据盘分开**：前者不会作为数据卷挂载，格式化也会被拒绝。关闭虚拟机的冷读回已验证，未验证非正常断电后的真实介质落盘。
 
 USB HID 键盘同样已支持（H2-2d），真机上 U 口键盘可以直接用；老机器
 进不了内核前仍靠 BIOS 的 USB Legacy 模拟（见排查表第 10 行）。
@@ -177,7 +187,7 @@ Windows 没有自带 `dd`，有三条可行路线，**任选其一**。最稳妥
 1. 去官网下载并安装 Win32 Disk Imager（开源）。
 2. 插上目标 U 盘。
 3. 打开程序：
-   - **Image File**：浏览选到 `os-image.bin`。
+   - **Image File**：浏览选到 `usb-image.bin`。
    - **Device**：下拉框选**目标 U 盘的盘符**（例如 `F:`）。
      **风险提示**：下拉框只显示盘符，务必对照"计算机"里看到的 U 盘盘符，
      不要凭记忆选。如果你有两块盘盘符相近，先拔掉无关盘再开程序。
@@ -192,12 +202,12 @@ Windows 没有自带 `dd`，有三条可行路线，**任选其一**。最稳妥
 
 #### 路线 B：Rufus（必须用"DD 镜像模式"，不是 ISO 模式）
 
-> 关键坑：Rufus 默认是 **ISO 镜像模式**，会把 os-image.bin 当 ISO 解构后
+> 如果写盘软件提供 **ISO 镜像模式**，不要选。它会解构镜像再
 > 按自己的引导方式写，**那会丢失我们的引导扇区，起不来**。必须选 **DD 镜像模式**。
 
 1. 插上目标 U 盘，打开 Rufus。
 2. **设备**下拉框选目标 U 盘（同样按盘符/容量确认）。
-3. 点 **选择**，挑 `os-image.bin`。
+3. 点 **选择**，挑 `usb-image.bin`。
 4. 选完之后 Rufus 会弹一个对话框：
    _"How do you want to write this image?"_（你要以哪种模式写入？）
    - 选 **`DD Image`**（DD 镜像模式），**不要选 `ISO Image`**。
@@ -217,7 +227,7 @@ Windows 没有自带 `dd`，有三条可行路线，**任选其一**。最稳妥
 ```cmd
 REM 先确认磁盘号（见 2.1 的"磁盘号确认方法"）。下面假设目标盘是 PhysicalDrive2。
 REM of 后面必须是 \\.\PhysicalDriveN，N 是物理磁盘号，不是盘符！
-dd if=os-image.bin of=\\.\PhysicalDrive2 bs=1M --progress
+dd if=usb-image.bin of=\\.\PhysicalDrive2 bs=1M --progress
 ```
 
 > 风险提示：`\\.\PhysicalDrive2` 是整个物理盘。N 写错，那块盘（可能是你的系统盘！）
@@ -265,7 +275,7 @@ sudo umount /dev/sdX*   # 把该盘所有分区都卸掉（U 盘通常是 sdX1 �
 
 # 3) 把镜像整盘写入。of 必须是整块设备 /dev/sdX，不能是某个分区 /dev/sdX1。
 #    写错盘同样毁数据——再核对一次 SIZE 对不对。
-sudo dd if=os-image.bin of=/dev/sdX bs=1M status=progress conv=fsync
+sudo dd if=usb-image.bin of=/dev/sdX bs=1M status=progress conv=fsync
 
 # 4) 等命令返回、缓冲落盘（conv=fsync 已保证），再拔出：
 sync
@@ -288,7 +298,7 @@ diskutil unmountDisk /dev/disk4
 
 # 3) 整盘写入。of 用 /dev/rdiskN（原始设备，比 /dev/diskN 快很多）。
 #    rdisk 写错同样毁数据，先按容量确认 N。
-sudo dd if=os-image.bin of=/dev/rdisk4 bs=1M
+sudo dd if=usb-image.bin of=/dev/rdisk4 bs=1M
 #    想看进度：macOS 的 dd 不支持 status=progress，可另开一个终端按 Ctrl+T 看实时进度。
 
 # 4) 写完确保缓冲落盘再拔：

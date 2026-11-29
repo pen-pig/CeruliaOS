@@ -4,8 +4,7 @@
  * 当前形态与边界（明确的"还没做什么"，避免看起来比实际更完整）：
  *   - 支持内核线程（ring0），抢占式时间片轮转
  *   - 每个任务有独立内核栈，切换时更新 TSS.esp0（ring3 陷入栈）
- *   - 单地址空间：所有任务共用内核页目录，不做 per-process CR3 切换
- *     （步骤 6c 的多用户进程才会引入）
+ *   - 内核线程使用内核页目录；用户进程各有页目录，同进程工作线程共用 CR3
  *   - 没有优先级、没有 SMP；阻塞睡眠用静态侵入式等待队列（步骤 8a：
  *     task_sleep/task_wake_all——条件检查与入队之间关中断，
  *     丢失唤醒窗口被结构性排除，超时由 PIT tick 驱动）
@@ -26,6 +25,8 @@
 #include "types.h"
 #include "fd.h"
 #include "elf.h"
+#include "fpu.h"
+#include "uservm.h"
 
 #define MAX_TASKS      8
 #define TASK_KSIZE     0x4000u          /* 每任务内核栈 16KB */
@@ -45,7 +46,7 @@ typedef enum {
     TASK_ZOMBIE
 } task_state_t;
 
-typedef struct {
+typedef struct task {
     uint32_t     esp;            /* 切换点栈指针；任务不在运行时有效 */
     uint32_t     kstack;         /* 内核栈底 */
     uint32_t     kstack_top;     /* 内核栈顶（也是 TSS.esp0 的值） */
@@ -60,13 +61,19 @@ typedef struct {
     uint32_t     cr3;               /* 进程页目录物理地址；0 = 用内核页目录 */
     uint8_t      is_user;           /* 1 = 用户进程：有独立地址空间，ring3 执行 */
     struct web_ipc *web;
-    uint8_t      x87_saved;
-    uint8_t      x87[108] __attribute__((aligned(4)));
+    uint8_t      fpu_saved;
+    fpu_state_t  fpu;
+    uservm_t     vm;
+    uint32_t     tls_base, tls_bytes;
+    uint8_t      tls_elf;
+    struct task *thread_owner;     /* non-NULL: borrows the owner's CR3 and VM */
+    uint32_t     thread_stack;      /* private anonymous region chosen by owner */
+    uint32_t     word_wait_slot;    /* 1-based physical wait key pin, or 0 */
+    uint8_t      word_wait_flags;   /* timeout armed / explicitly selected */
     int          exit_code;         /* 退出码（ZOMBIE 时有效） */
     uint32_t     user_stack_phys;   /* 用户栈首物理页（连续 user_stack_pages 页） */
     uint32_t     user_stack_pages;
     uint32_t     pd_phys;           /* 进程页目录物理页（回收用记账） */
-    uint32_t     pt_phys;           /* 用户区页表物理页（4-8MB，回收用记账） */
     elf_image_t  img;               /* ELF 段记账：退出时按账回收物理页 */
 
     /* ---- 步骤 8a：可睡眠的阻塞原语（等待队列） ---- */
@@ -91,7 +98,10 @@ int task_create(const char *name, void (*fn)(void *), void *arg);
  * 返回 pid，失败返回 -1。地址空间的回收账目由调用方（exec）填进 task_t。
  */
 int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
-                        uint32_t pd_phys);
+                        uint32_t pd_phys, uint32_t tls_tp);
+int task_create_thread(uint32_t entry, uint32_t stack_base, uint32_t arg);
+int task_join_thread(int tid, uint32_t *status);
+int task_has_live_threads(const task_t *owner);
 
 /* 按 pid 找任务（找不到返回 0） */
 task_t *task_find(int pid);
@@ -120,8 +130,8 @@ int task_wait_pid(int pid);
 int task_wait_pid_opt(int pid, int options);
 
 /*
- * fork 当前用户进程（SYS_FORK 实现）：复制父进程的用户地址空间（4-8MB 区间，
- * 逐页深拷贝、每页独立记账）与 fd 表（普通文件 data 深拷贝、pipe 递增引用计数），
+ * fork 当前用户进程（SYS_FORK 实现）：复制父进程的 ELF、栈和私人匿名映射，
+ * 继承共享映射，并复制 fd 表（普通文件 data 深拷贝、pipe 递增引用计数），
  * 新建一个可运行子任务。父进程返回子 pid，子进程返回 0，失败返回 -1。
  * syscall_frame 必须是 syscall_handler 入口处的 esp（用于复制父进程的用户寄存器
  * 帧，使子进程从 fork 调用点之后原样继续）。复制中途失败会对称回滚已分配资源。
@@ -144,6 +154,9 @@ void task_sleep(wait_queue_t *wq, uint32_t timeout_ms);
 
 /* 唤醒整条等待队列（IRQ 处理 / 资源就绪方调用；IF=0 上下文安全） */
 void task_wake_all(wait_queue_t *wq);
+/* Kernel-only key is the physical word from a live shared VM mapping. */
+int task_wait_word(uint32_t key, uint32_t expected, uint32_t timeout_ms);
+int task_wake_word(uint32_t key, uint32_t limit); /* number actually dequeued */
 
 /* PIT 每 tick 调用（IRQ0 上下文）：到点的定时睡眠者回 READY */
 void task_timer_tick(void);

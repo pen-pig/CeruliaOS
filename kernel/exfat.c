@@ -42,6 +42,8 @@ static int my_strcmp(const char *a, const char *b) {
 // 合并结构字段偏移（文件名 UTF-16 从 out[4] 起，最多 255 字符，占 510 字节）
 #define EXFAT_MERGED_CLUSTER_OFF 600
 #define EXFAT_MERGED_SIZE_OFF    604
+#define EXFAT_MERGED_STREAM_OFF  608
+#define EXFAT_MERGED_VALID_OFF   612
 void exfat_set_drive(uint8_t drive) {
     if (drive != exfat_drive) exfat_fat_cache_drop();   /* 换盘：旧 FAT 缓存作废 */
     exfat_drive = drive;
@@ -58,20 +60,27 @@ static int exfat_cluster_valid(uint32_t cluster) {
     return cluster >= 2 && cluster < exfat_info.cluster_count + 2;
 }
 
+/* On-disk geometry uses volume sectors; only the I/O boundary uses 512B. */
+static uint32_t exfat_cluster_lba(uint32_t cluster) {
+    uint32_t sector = exfat_info.cluster_heap_offset +
+                      (cluster - 2u) * exfat_info.sectors_per_cluster;
+    return exfat_partition_start + sector * (exfat_info.bytes_per_sector / 512u);
+}
+
+static uint32_t exfat_cluster_blocks(void) {
+    return exfat_info.sectors_per_cluster * (exfat_info.bytes_per_sector / 512u);
+}
+
 static int exfat_read_cluster(uint32_t cluster, uint8_t *buffer) {
     if (!exfat_cluster_valid(cluster)) return -1;
-    uint32_t first_sector = exfat_partition_start + exfat_info.cluster_heap_offset +
-                            (cluster - 2) * exfat_info.sectors_per_cluster;
-    return ata_read_sectors(exfat_drive, first_sector,
-                            exfat_info.sectors_per_cluster, buffer);
+    return ata_read_sectors(exfat_drive, exfat_cluster_lba(cluster),
+                            exfat_cluster_blocks(), buffer);
 }
 
 static int exfat_write_cluster(uint32_t cluster, const uint8_t *buffer) {
     if (!exfat_cluster_valid(cluster)) return -1;
-    uint32_t first_sector = exfat_partition_start + exfat_info.cluster_heap_offset +
-                            (cluster - 2) * exfat_info.sectors_per_cluster;
-    return ata_write_sectors(exfat_drive, first_sector,
-                             exfat_info.sectors_per_cluster, buffer);
+    return ata_write_sectors(exfat_drive, exfat_cluster_lba(cluster),
+                             exfat_cluster_blocks(), buffer);
 }
 
 /* FAT 扇区缓存：**没有它就是"扫一遍 FAT = 每个簇一次磁盘读"**。
@@ -84,8 +93,14 @@ static uint8_t g_fat_sector[512];
 static uint32_t g_fat_sector_no = 0xFFFFFFFF;
 static void exfat_fat_cache_drop(void) { g_fat_sector_no = 0xFFFFFFFF; }
 
+static uint32_t exfat_fat_lba(uint32_t cluster) {
+    return exfat_partition_start + exfat_info.fat_offset *
+           (exfat_info.bytes_per_sector / 512u) + cluster / 128u;
+}
+
 static uint32_t exfat_read_fat_entry(uint32_t cluster) {
-    uint32_t fat_sector = exfat_partition_start + exfat_info.fat_offset + (cluster / 128);
+    if (cluster >= exfat_info.cluster_count + 2u) return 0xffffffffu;
+    uint32_t fat_sector = exfat_fat_lba(cluster);
     uint32_t fat_offset = (cluster % 128) * 4;
     if (g_fat_sector_no != fat_sector) {
         if (exfat_read_sector(fat_sector, g_fat_sector) != 0) {
@@ -98,7 +113,8 @@ static uint32_t exfat_read_fat_entry(uint32_t cluster) {
 }
 
 static int exfat_write_fat_entry(uint32_t cluster, uint32_t value) {
-    uint32_t fat_sector = exfat_partition_start + exfat_info.fat_offset + (cluster / 128);
+    if (cluster >= exfat_info.cluster_count + 2u) return -1;
+    uint32_t fat_sector = exfat_fat_lba(cluster);
     uint32_t fat_offset = (cluster % 128) * 4;
     uint8_t sector[512];
     if (exfat_read_sector(fat_sector, sector) != 0) return -1;
@@ -413,9 +429,12 @@ static int exfat_parse_entry_set(const uint8_t *entry, uint8_t *out) {
     /* 上界校验：255 字符名最多 17+1 个条目，超界值说明目录项损坏 */
     if (sec_count < 2 || sec_count > 20) return -1;
     const uint8_t *ec0 = entry + 32;
+    if (ec0[0] != 0xC0) return -1;
     int name_len = ec0[3];
     uint32_t first_cluster = *((uint32_t*)(ec0 + 0x14));
     uint64_t data_len = *((uint64_t*)(ec0 + 0x18));
+    uint64_t valid_len = *((uint64_t*)(ec0 + 8));
+    if (valid_len > data_len) return -1;
 
     for (int i = 0; i < 32; i++) out[i] = 0;
     out[0] = 0x85;
@@ -435,6 +454,9 @@ static int exfat_parse_entry_set(const uint8_t *entry, uint8_t *out) {
     /* The FS API is 32-bit: saturate so a large file cannot look small. */
     *((uint32_t*)(out + EXFAT_MERGED_SIZE_OFF)) =
         data_len > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)data_len;
+    out[EXFAT_MERGED_STREAM_OFF] = ec0[1];
+    *((uint32_t*)(out + EXFAT_MERGED_VALID_OFF)) =
+        valid_len > 0xFFFFFFFFull ? 0xFFFFFFFFu : (uint32_t)valid_len;
     return 0;
 }
 
@@ -914,6 +936,7 @@ uint32_t exfat_checksum_c(const uint8_t *data, int len) {
 }
 
 int exfat_format(uint32_t part_start) {
+    if (ata_logical_sector_size(exfat_drive) != 512u) return -1;
     exfat_info.bytes_per_sector = 512;
     exfat_info.sectors_per_cluster = 1;
     exfat_info.fat_offset = 25;         // 备份启动区占 13-24，FAT 必须从 25 开始
@@ -1171,57 +1194,48 @@ int exfat_format(uint32_t part_start) {
     return 0;
 }
 
+static int exfat_is_vbr(const uint8_t *sec) {
+    return sec[0] == 0xebu && sec[1] == 0x76u && sec[2] == 0x90u &&
+           memcmp(sec + 3, "EXFAT   ", 8) == 0 && sec[510] == 0x55u && sec[511] == 0xaau;
+}
+
 int exfat_init(void) {
-    uint8_t mbr[512];
+    uint8_t mbr[512], vbr[512];
 
     /* 挂载=可能换了卷/换了几何：FAT 缓存必须作废，否则会按旧卷的
      * fat_offset 解析新卷的簇链。 */
+    exfat_ready = 0;
     exfat_fat_cache_drop();
+    exfat_bitmap_cluster = 0;
     exfat_bitmap_bytes = 0;
 
     if (exfat_read_sector(0, mbr) != 0) {
         return -1;
     }
 
-    int found_vbr = 0;
-    if (mbr[510] == 0x55 && mbr[511] == 0xAA) {
+    uint32_t extent = 0;
+    exfat_partition_start = 0;
+    if (exfat_is_vbr(mbr)) {
+        extent = ata_capacity(exfat_drive);
+        memcpy(vbr, mbr, sizeof(vbr));
+    } else if (mbr[510] == 0x55 && mbr[511] == 0xAA) {
         for (int i = 0; i < 4; i++) {
-            uint8_t *entry = mbr + 446 + i * 16;
-            if (entry[4] != 0) {
-                uint32_t part_start = *((uint32_t*)(entry + 8));
-                uint8_t vbr[512];
-                if (exfat_read_sector(part_start, vbr) == 0 &&
-                    vbr[0] == 0xEB && vbr[1] == 0x76 && vbr[2] == 0x90) {
-                    exfat_partition_start = part_start;
-                    found_vbr = 1;
-                    break;
-                }
+            uint32_t start, count;
+            if (ata_mbr_extent(exfat_drive, mbr + 446 + i * 16, &start, &count) &&
+                exfat_read_sector(start, vbr) == 0 && exfat_is_vbr(vbr)) {
+                exfat_partition_start = start;
+                extent = count;
+                break;
             }
         }
     }
-
-    if (!found_vbr) {
-        uint8_t vbr[512];
-        if (exfat_read_sector(0, vbr) == 0 &&
-            vbr[0] == 0xEB && vbr[1] == 0x76 && vbr[2] == 0x90) {
-            exfat_partition_start = 0;
-            found_vbr = 1;
-        }
-    }
-
-    if (!found_vbr) {
-        return -2;  // 需要格式化
-    }
-
-    uint8_t vbr[512];
-    if (exfat_read_sector(exfat_partition_start, vbr) != 0) return -1;
-    if (vbr[0] != 0xEB || vbr[1] != 0x76 || vbr[2] != 0x90) return -1;
+    if (!extent) return -2;
 
     // 标准 exFAT VBR 解析
     uint8_t bps_shift = vbr[0x6C];   // BytesPerSectorShift @0x6C (spec)
     uint8_t spc_shift = vbr[0x6D];   // SectorsPerClusterShift @0x6D (spec)
     if (bps_shift < 9 || bps_shift > 12) return -1;
-    if (spc_shift > 4) return -1;    // 先校验，避免 1 << spc_shift 移位越界（UB）
+    if (bps_shift + spc_shift > 13u) return -1;  /* existing 8 KiB cluster buffers */
     exfat_info.bytes_per_sector = 1 << bps_shift;
     exfat_info.sectors_per_cluster = 1 << spc_shift;
     exfat_info.fat_offset = *((uint32_t*)(vbr + 0x50));
@@ -1232,8 +1246,17 @@ int exfat_init(void) {
     exfat_info.volume_length = *((uint64_t*)(vbr + 0x48));
     exfat_info.partition_offset = exfat_partition_start;
 
-    if (exfat_info.bytes_per_sector != 512) return -1;
-    if (exfat_info.sectors_per_cluster == 0) return -1;
+    uint32_t scale = exfat_info.bytes_per_sector / 512u;
+    uint32_t native = ata_logical_sector_size(exfat_drive);
+    if (native != exfat_info.bytes_per_sector || exfat_info.volume_length > extent / scale ||
+        vbr[0x6e] != 1u || exfat_info.fat_offset < 24u ||
+        (uint64_t)exfat_info.fat_offset + exfat_info.fat_length > exfat_info.cluster_heap_offset ||
+        (uint64_t)exfat_info.cluster_heap_offset +
+            (uint64_t)exfat_info.cluster_count * exfat_info.sectors_per_cluster > exfat_info.volume_length ||
+        !exfat_info.cluster_count || exfat_info.cluster_count > 0xfffffff5u ||
+        ((uint64_t)exfat_info.cluster_count + 2u) * 4u >
+            (uint64_t)exfat_info.fat_length * exfat_info.bytes_per_sector ||
+        !exfat_cluster_valid(exfat_info.root_dir_cluster)) return -1;
 
     // 从根目录 0x81 条目解析 Allocation Bitmap 簇号（不再硬编码簇3）
     {
@@ -1455,8 +1478,8 @@ uint32_t exfat_get_file_clusters(const char *name) {
     return n;
 }
 
-int exfat_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
-    if (!exfat_ready) return -1;
+int exfat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx) {
+    if (!exfat_ready || !sink) return -1;
 
     uint32_t dir = 0;
     char leaf[128];
@@ -1464,29 +1487,49 @@ int exfat_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
 
     uint8_t entry[1024];
     if (exfat_find_entry(dir, leaf, entry) < 0) return -1;
+    if (entry[1] & EXFAT_ATTR_DIRECTORY) return -1;
     uint32_t file_start_cluster = *((uint32_t*)(entry + EXFAT_MERGED_CLUSTER_OFF));
     uint32_t file_size = *((uint32_t*)(entry + EXFAT_MERGED_SIZE_OFF));
     if (file_size == 0) return 0;
-    if (file_start_cluster == 0) return -1;
+    if (!exfat_cluster_valid(file_start_cluster)) return -1;
 
+    static uint8_t cluster_data[512 * 16] XF_HIBUF;
     uint32_t cluster_size = exfat_info.bytes_per_sector * exfat_info.sectors_per_cluster;
+    if (!cluster_size || cluster_size > sizeof(cluster_data)) return -1;
+    uint32_t valid_size = *((uint32_t*)(entry + EXFAT_MERGED_VALID_OFF));
+    int no_chain = (entry[EXFAT_MERGED_STREAM_OFF] & 2u) != 0;
+    uint32_t needed = (file_size - 1u) / cluster_size + 1u;
+    if (needed > exfat_info.cluster_count ||
+        (no_chain && needed > exfat_info.cluster_count + 2u - file_start_cluster))
+        return -1;
     uint32_t bytes_read = 0;
     uint32_t current_cluster = file_start_cluster;
     while (bytes_read < file_size && bytes_read < max_size) {
-        static uint8_t cluster_data[512 * 16] XF_HIBUF;
-        if (exfat_read_cluster(current_cluster, cluster_data) != 0) return -1;
+        if (!exfat_cluster_valid(current_cluster)) return -1;
         uint32_t to_copy = file_size - bytes_read;
         if (to_copy > cluster_size) to_copy = cluster_size;
         if (to_copy > max_size - bytes_read) to_copy = max_size - bytes_read;
-        for (uint32_t i = 0; i < to_copy; i++) {
-            buffer[bytes_read + i] = cluster_data[i];
-        }
+        uint32_t initialized = valid_size > bytes_read ? valid_size - bytes_read : 0;
+        if (initialized > to_copy) initialized = to_copy;
+        if (initialized && exfat_read_cluster(current_cluster, cluster_data) != 0) return -1;
+        /* On-disk bytes after ValidDataLength are not part of the stream. */
+        if (initialized < to_copy) memset(cluster_data + initialized, 0, to_copy - initialized);
+        if (sink(ctx, bytes_read, cluster_data, to_copy) != 0) return -1;
         bytes_read += to_copy;
         if (bytes_read >= file_size || bytes_read >= max_size) break;
-        current_cluster = exfat_read_fat_entry(current_cluster);
+        current_cluster = no_chain ? current_cluster + 1u : exfat_read_fat_entry(current_cluster);
         if (current_cluster >= 0xFFFFFFF8) break;  // 链结束或坏簇
     }
     return (int)bytes_read;
+}
+
+static int exfat_linear_sink(void *ctx, uint32_t off, const uint8_t *data, uint32_t size) {
+    memcpy((uint8_t *)ctx + off, data, size);
+    return 0;
+}
+
+int exfat_read_file(const char *name, uint8_t *buffer, uint32_t max_size) {
+    return exfat_read_file_into(name, max_size, exfat_linear_sink, buffer);
 }
 
 /*
@@ -1519,15 +1562,13 @@ static void exfat_free_cluster_chain(uint32_t head) {
  * restore leaves both data allocations reserved for later consistency checks. */
 static int exfat_replace_entry(uint32_t dir, uint8_t *buffer, uint32_t off,
                                uint32_t first, uint32_t size) {
-    uint32_t cluster_size = exfat_info.sectors_per_cluster * 512u;
+    uint32_t cluster_size = exfat_cluster_blocks() * 512u;
     uint32_t cluster = dir;
     for (uint32_t i = 0; i < off / cluster_size; i++) {
         cluster = exfat_read_fat_entry(cluster);
         if (!exfat_cluster_valid(cluster)) return -1;
     }
-    uint32_t heap = exfat_partition_start + exfat_info.cluster_heap_offset;
-    uint32_t spc = exfat_info.sectors_per_cluster;
-    uint32_t first_lba = heap + (cluster - 2) * spc + (off % cluster_size) / 512u;
+    uint32_t first_lba = exfat_cluster_lba(cluster) + (off % cluster_size) / 512u;
     uint32_t primary_off = off & ~511u;
     uint32_t stream_off = (off + 32u) & ~511u;
     uint32_t stream_lba = first_lba;
@@ -1536,7 +1577,7 @@ static int exfat_replace_entry(uint32_t dir, uint8_t *buffer, uint32_t off,
         if ((off + 32u) % cluster_size == 0) {
             uint32_t next = exfat_read_fat_entry(cluster);
             if (!exfat_cluster_valid(next)) return -1;
-            stream_lba = heap + (next - 2) * spc;
+            stream_lba = exfat_cluster_lba(next);
         }
     }
 

@@ -415,7 +415,7 @@ void kernel_main(void) {
      * 引导扇区 0x1FC，boot/stage2.asm 运行时读取（0 或超上限时兜底成上限）。 */
     klog("Boot: kernel above 1MB (BIOS: boot/stage2.asm; UEFI: uefi/main.c)");
     klog("Boot: A20 gate enabled (BIOS int 15h / port 0x92 / KBC fallback)");
-    klog_hex32("Boot: kernel GDT (6 descriptors), TSS esp0=0x", SYSCALL_TRAP_STACK_TOP, "");
+    klog_hex32("Boot: kernel GDT (7 descriptors), TSS esp0=0x", SYSCALL_TRAP_STACK_TOP, "");
     if (!gop_console) klog("VGA text mode: 80x25 active");
 
     /* GDT 必须先于 IDT 之后的任何用户态机制建立：ring3 段与 TSS 都在这里 */
@@ -459,15 +459,24 @@ void kernel_main(void) {
          * The CMOS 16-bit extended field overflows above 64MB anyway. */
         uint32_t usable_kb = 0;
         int marked = pmm_apply_uefi_map(&usable_kb);
-        klog_ok("Memory: UEFI GetMemoryMap handoff applied (header 0x5020)");
+        if (marked >= 0)
+            klog_ok("Memory: UEFI GetMemoryMap handoff applied (header 0x5020)");
+        else
+            klog_fail("Memory: invalid UEFI handoff, allocator has no approved pages");
         klog_dec32("Memory: usable ", usable_kb, "K (reclaimable after EBS)");
-        klog_dec32("PMM: UEFI-reserved pages marked in 42-48 MiB pool: ", (uint32_t)marked, "");
+        if (marked >= 0)
+            klog_dec32("PMM: UEFI-reserved pages marked in 42-48 MiB pool: ", (uint32_t)marked, "");
     } else {
         uint16_t conv = cmos_read16(0x15);
         uint16_t ext  = cmos_read16(0x17);
         klogf("Memory: conventional ", conv, 0, "K, extended ", ext, 0, "K (CMOS 16-bit field)");
         klog_dec32("Memory: total ", (uint32_t)conv + ext, "K");
+        if (pmm_apply_bios_map())
+            klog_ok("Memory: BIOS E820 handoff applied");
+        else
+            klog("Memory: no complete BIOS E820 map; legacy PMM only");
     }
+    klog_dec32("PMM: admitted ", pmm_total_pages() * 4u, " KiB before drivers");
 
     /* ATA 磁盘：真实探测，读 LBA0 */
     uint8_t mbr[512];

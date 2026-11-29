@@ -225,7 +225,8 @@ static void ahci_comreset(uint32_t pr) {
 static int ahci_submit(uint8_t port, uint8_t ata_cmd, int is_write,
                        uint32_t lba, void *buf, uint32_t count) {
     if (port >= AHCI_MAX_PORTS) return -1;
-    if (count == 0 || count > 128u) return -1;   /* PRDT 单条目上限内 */
+    if (count > 128u || (count && !buf) ||
+        (!count && (ata_cmd!=0xe7u && ata_cmd!=0xeau))) return -1;
     /* 注意：探测路径在置 g_online 之前就要发 IDENTIFY，这里不能按
      * g_online 拦——否则探测自锁（IDENTIFY 永远发不出去，曾踩）。
      * online 门槛由 read/write_sector 的调用方各自把关。 */
@@ -233,12 +234,14 @@ static int ahci_submit(uint8_t port, uint8_t ata_cmd, int is_write,
     uint8_t *cl = g_cl[port];
     uint8_t *ct = g_ct[port];
     uint32_t pr = 0x100u + (uint32_t)port * 0x80u;
+    /* Check before touching DMA-owned memory after an earlier timeout. */
+    if (ahci_wait_clear(pr + PX_CI, 1u, AHCI_CMD_MS) & 1u) return -1;
 
     /* 命令头：清 8 个 dword */
     for (int i = 0; i < 8; i++) ((uint32_t *)cl)[i] = 0;
     /* CFL=5（CFIS 5 dword），W=写标志（bit 6，见 CH_WRITE 注释里的真机事故），
      * PRDTL=1。曾误用 bit 7（P 位）当 W——QEMU 不读该位所以测试照绿。 */
-    ((uint32_t *)cl)[0] = CH_CFL(5u) | (is_write ? CH_WRITE : 0u) | CH_PRDTL(1u);
+    ((uint32_t *)cl)[0] = CH_CFL(5u) | (is_write ? CH_WRITE : 0u) | CH_PRDTL(!!count);
     ((uint32_t *)cl)[2] = (uint32_t)(size_t)ct;   /* CTBA */
     ((uint32_t *)cl)[3] = 0;                       /* CTBAU */
 
@@ -261,13 +264,13 @@ static int ahci_submit(uint8_t port, uint8_t ata_cmd, int is_write,
     ct[6] = (uint8_t)((lba >> 16) & 0xFFu);
     ct[12] = (uint8_t)(count & 0xFFu);   /* 扇区数 7:0 */
     ct[13] = (uint8_t)((count >> 8) & 0xFFu);   /* 扇区数 15:8 */
-    if (g_lba48[port]) {
+    if (count && g_lba48[port]) {
         ct[7] = 0x40;                   /* device: LBA 模式 */
         ct[8] = (uint8_t)((lba >> 24) & 0xFFu);
         ct[9] = 0;                      /* LBA 39:32（块接口 lba 为 32 位，恒 0） */
         ct[10] = 0;                     /* LBA 47:40 恒 0 */
         ct[11] = 0;                     /* feature 15:8 */
-    } else {
+    } else if (count) {
         ct[7] = (uint8_t)(0x40u | ((lba >> 24) & 0x0Fu)); /* LBA28：高 4 位入 device */
         ct[8] = 0;
         ct[9] = 0; ct[10] = 0; ct[11] = 0;
@@ -275,11 +278,11 @@ static int ahci_submit(uint8_t port, uint8_t ata_cmd, int is_write,
 
     /* PRDT（命令表偏移 0x80，规范定义；QEMU 硬编码同值）：单条目覆盖
      * count*512 字节（缓冲连续），I=1 */
-    uint32_t *prdt = (uint32_t *)(ct + 0x80);
-    prdt[0] = (uint32_t)(size_t)buf;
-    prdt[1] = 0;
-    prdt[2] = 0;
-    prdt[3] = (count * 512u - 1u) | (1u << 31);
+    if (count) {
+        uint32_t *prdt = (uint32_t *)(ct + 0x80);
+        prdt[0] = (uint32_t)(size_t)buf;
+        prdt[3] = (count * 512u - 1u) | (1u << 31);
+    }
 
     /* 结构写好后再发命令（UC MMIO 强序 + 编译器屏障） */
     asm volatile("" ::: "memory");
@@ -287,7 +290,6 @@ static int ahci_submit(uint8_t port, uint8_t ata_cmd, int is_write,
     /* 清错误状态，等槽 0 空闲（时间上限，不是迭代次数） */
     aw(pr + PX_SERR, ~0u);
     aw(pr + PX_IS, ~0u);
-    ahci_wait_clear(pr + PX_CI, 1u, AHCI_CMD_MS);
 
     asm volatile("" ::: "memory");
     aw(pr + PX_CI, ar(pr + PX_CI) | 1u);   /* 发出命令 */
@@ -489,6 +491,12 @@ int ahci_write_sectors(uint8_t port, uint32_t lba, uint32_t count, const uint8_t
     if (port >= AHCI_MAX_PORTS || !g_online[port]) return -1;
     uint8_t cmd = g_lba48[port] ? 0x35u : 0xCAu;
     return ahci_submit(port, cmd, 1, lba, (void *)buffer, count);
+}
+
+int ahci_flush(uint8_t port) {
+    if (!ahci_port_present(port)) return -1;
+    uint16_t w83=(uint16_t)(g_id[port][166]|((uint16_t)g_id[port][167]<<8));
+    return ahci_submit(port,(w83&0xe000u)==0x6000u?0xeau:0xe7u,0,0,0,0);
 }
 
 int ahci_init(void) {

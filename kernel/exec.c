@@ -3,17 +3,13 @@
  *
  * 步骤 6c 起，exec 不再是"借 shell 的栈和地址空间同步跑一段"：
  *   1) 读文件 + ELF 校验（不可信输入，全部在装载前拦下）
- *   2) 为进程建独立页目录：内核区（identity + LFB）共享内核页表，
- *      用户区 4-8MB 用**本进程私有**的页表
+ *   2) 为进程建独立页目录，按需添加私有 ELF 和栈页表
  *   3) 装载 ELF、分配并清零用户栈、按 System V i386 压 argc/argv
  *   4) task_create_process()：登记成一个可抢占的用户进程（ring3 出场帧）
  *   5) exec_file() 阻塞等待它结束（wait 语义），返回退出码
  *
- * 为什么第 2 步要用"临时借用内核 PD[1]"的小技巧：
- *   elf_load()/paging_map() 都是对**当前 CR3** 的页表操作，而装载必须在
- *   进程的私有页表里落 PTE。做法是把 4-8MB 的 PDE 临时指向子进程页表，
- *   装载完再还原 + 刷 TLB。整个过程只有一个可运行任务（shell 自己），
- *   不会被抢占打断——这是本实现成立的前提。
+ * ELF 和栈通过内核物理直映别名初始化，页表只写入未发布的新页目录。
+ * 不临时借用内核 PDE，也不在整个文件载入阶段关闭中断。
  *
  * 安全要点：
  *   - ELF 是**不可信输入**。所有越界检查都在 elf.c，这里不重复信任它。
@@ -34,7 +30,7 @@
 #include "syscall.h"
 #include "task.h"
 #include "panic.h"
-#include "kmalloc.h"
+#include "irqflags.h"
 
 /* ---------- 小工具（不依赖 libc） ---------- */
 static uint32_t x_strlen(const char *s) {
@@ -48,11 +44,11 @@ static uint32_t x_strlen(const char *s) {
  * 返回 0 表示会越过栈底 floor —— 调用方必须据此放弃并回滚：
  * 越过 floor 就是写到未映射的地址，内核当场 #PF。
  */
-static uint32_t ustack_push_str(uint32_t sp, uint32_t floor,
+static uint32_t ustack_push_str(uint32_t sp, uint32_t floor, uint32_t sphys,
                                 const char *s, uint32_t len) {
     if (len + 1u > sp - floor) return 0;
     sp -= len + 1u;
-    char *d = (char *)sp;
+    char *d = (char *)(sphys + sp - floor);
     for (uint32_t i = 0; i < len; i++) d[i] = s[i];
     d[len] = '\0';
     return sp;
@@ -60,40 +56,64 @@ static uint32_t ustack_push_str(uint32_t sp, uint32_t floor,
 
 /* ---------- 主体 ---------- */
 
-/*
- * 回收 spawn 过程中已分配的一切。
- * 必须在"内核 PD[1] 仍指向子进程页表"时调用——这样 elf_unload 的
- * paging_unmap 正好落在私有页表上；调用方随后还原 PDE 并刷 TLB。
- */
-static void spawn_teardown(elf_image_t *img, uint32_t stack_base,
-                           uint32_t sphys, uint32_t pages,
-                           uint32_t pd_phys, uint32_t pt_phys) {
-    if (img) elf_unload(img);
-    if (sphys) {
-        for (uint32_t k = 0; k < pages; k++) {
-            paging_unmap(stack_base + k * PMM_PAGE_SIZE);
-            pmm_free_page(sphys + k * PMM_PAGE_SIZE);
-        }
-    }
-    if (pt_phys) pmm_free_page(pt_phys);
-    if (pd_phys) pmm_free_page(pd_phys);
+static void spawn_teardown(uint32_t pd, elf_image_t *img, uint32_t sphys, uint32_t pages) {
+    paging_user_destroy(pd);
+    elf_release(img);
+    if (sphys) pmm_free_pages(sphys, pages);
 }
 
-/*
- * 归还"临时借用的内核 PD[1]"并解除抢占禁令。
- *
- * 借用期间必须关中断：PD[1] 被改成了子进程的私有页表，此时若有别的任务
- * 被调度进来，它看到的 4-8MB 是别人的用户空间——即便本实现里 exec 期间
- * 只有 shell 一个可运行任务（exec 阻塞在 wait 上），这个前提一旦被后续
- * 步骤（后台任务 / 网络）打破就是静默的内存破坏。关中断把它变成不变式。
- *
- * 还原后必须重载 CR3：借用期间在 4-8MB 上建立的 TLB 缓存全部作废。
- */
-static void restore_borrow(uint32_t save_pde1) {
-    uint32_t *kpd = (uint32_t *)PAGING_PD_ADDR;
-    kpd[1] = save_pde1;
-    paging_switch_cr3(PAGING_PD_ADDR);
-    task_unlock();
+static int image_covers_stack(const elf_image_t *img, uint32_t base) {
+    for (uint32_t i = 0; i < img->nseg; ++i)
+        if (img->seg[i].va < USER_STACK_TOP &&
+            img->seg[i].va + img->seg[i].pages * PAGE_SIZE > base) return 1;
+    return 0;
+}
+
+typedef struct {
+    elf_input_t input;
+    uint32_t linear_phys;
+    pmm_frames_t *frames;
+} exec_source_t;
+
+static void release_source(exec_source_t *source) {
+    if (source->frames) pmm_frames_release(source->frames);
+    if (source->linear_phys)
+        pmm_free_pages(source->linear_phys, (source->input.size - 1u) / PAGE_SIZE + 1u);
+}
+
+static int stage_sink(void *ctx, uint32_t offset, const uint8_t *bytes, uint32_t n) {
+    return pmm_frames_write(ctx, offset, bytes, n);
+}
+
+/* Hold the filesystem lock from sizing through reading the snapshot. ELF
+ * validation/mapping uses only the snapshot and need not hold the lock. */
+static int stage_disk(const char *path, int from_sysvol, exec_source_t *source,
+                      const char **why) {
+    #define STAGE_FAIL(n, msg) do { *why = (msg); return (n); } while (0)
+    if (!from_sysvol && !fs_ready()) STAGE_FAIL(-1, "no filesystem mounted");
+    uint32_t size = from_sysvol ? sysvol_size(path) : fs_get_file_size(path);
+    if (!size) STAGE_FAIL(-2, "file not found or empty");
+    if (!from_sysvol && fs_check_exec(path) != 0) STAGE_FAIL(-2, "execute permission denied");
+    if (size > 0x7fffffffu) STAGE_FAIL(-3, "file size cannot be represented by read");
+
+    uint32_t pages = (size - 1u) / PAGE_SIZE + 1u;
+    source->input.size = size;
+    int got;
+    if (!from_sysvol && fs_has_file_sink()) {
+        source->frames = pmm_frames_alloc(pages, 0);
+        if (!source->frames) STAGE_FAIL(-3, "out of pages for ELF input");
+        source->input.frames = source->frames;
+        got = fs_read_file_into(path, size, stage_sink, source->frames);
+    } else {
+        source->linear_phys = pmm_alloc_pages(pages);
+        if (!source->linear_phys) STAGE_FAIL(-3, "out of contiguous pages for ELF input");
+        uint8_t *buf = (uint8_t *)source->linear_phys;
+        source->input.linear = buf;
+        got = from_sysvol ? sysvol_read(path, buf, size) : fs_read_file(path, buf, size);
+    }
+    if (got != (int)size) STAGE_FAIL(-2, "read failed");
+    return 0;
+    #undef STAGE_FAIL
 }
 
 /*
@@ -119,108 +139,70 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
         from_sysvol = 1;
     }
 
-    if (!web&&!from_sysvol && !fs_ready())   FAIL(-1, "no filesystem mounted");
-
-    uint32_t size = web?(uint32_t)(webjs_elf_end-webjs_elf_start):
-                    from_sysvol ? sysvol_size(src) : fs_get_file_size(src);
-    if (size == 0)                     FAIL(-2, "file not found or empty");
-    if (!web&&!from_sysvol && fs_check_exec(src) != 0) FAIL(-2, "execute permission denied");
-    if (!web&&size > EXEC_MAX_IMAGE)         FAIL(-3, "file too large");
-
-    uint8_t *buf = web?(uint8_t*)webjs_elf_start:(uint8_t *)kmalloc(size);
-    if (buf == 0)                      FAIL(-3, "out of kernel heap");
-    /* fs_read_file 成功时返回读取字节数（>0），失败返回 -1：
-     * 必须核对字节数而不是判 0——判 0 会把成功当失败。 */
-    int got = web?(int)size:from_sysvol ? sysvol_read(src, buf, size)
-                          : fs_read_file(src, buf, size);
-    if (got != (int)size) {
-        if(!web) kfree(buf);
-        FAIL(-2, "read failed");
-    }
-
+    exec_source_t source = {0};
     const char *ewhy = 0;
-    if (elf_validate(buf, size, &ewhy) != 0) {
-        if(!web) kfree(buf);
-        if (why) *why = (ewhy ? ewhy : "not a valid ELF32 image");
-        return -4;
+    if (web) {
+        source.input.size = (uint32_t)(webjs_elf_end - webjs_elf_start);
+        source.input.linear = webjs_elf_start;
+    } else {
+        if (!from_sysvol) fs_operation_lock();
+        int rc = stage_disk(src, from_sysvol, &source, &ewhy);
+        if (!from_sysvol) fs_operation_unlock();
+        if (rc != 0) {
+            release_source(&source);
+            FAIL(rc, ewhy);
+        }
     }
 
-    /* ---- 1) 进程地址空间：页目录 + 用户区页表 ---- */
-    uint32_t *kpd = (uint32_t *)PAGING_PD_ADDR;      /* 内核页目录（identity） */
-    uint32_t pd_phys = pmm_alloc_page();
-    uint32_t pt_phys = pmm_alloc_page();
-    if (pd_phys == 0 || pt_phys == 0) {
-        if (pd_phys) pmm_free_page(pd_phys);
-        if (pt_phys) pmm_free_page(pt_phys);
-        if(!web) kfree(buf);
+    uint32_t pd_phys = paging_user_create();
+    if (!pd_phys) {
+        release_source(&source);
         FAIL(-4, "out of pages for process address space");
     }
-    /* pmm 契约：返回的页内容未定义，交出去前必须自己清零 */
-    memset((void *)pd_phys, 0, PMM_PAGE_SIZE);
-    memset((void *)pt_phys, 0, PMM_PAGE_SIZE);
-
-    /* 内核区在**所有**进程页目录里共享同一批页表（identity + LFB），
-     * 用户区（4-8MB，PDE 索引 1）换成本进程私有页表。 */
-    uint32_t *upd = (uint32_t *)pd_phys;
-    for (uint32_t i = 0; i < 1024u; i++) {
-        if (i == 1u) continue;
-        if (kpd[i] & PTE_P) upd[i] = kpd[i];
-    }
-    upd[1] = pt_phys | PTE_P | PTE_RW | PTE_US;
-
-    /* 临时借用：让 4-8MB 的映射操作落进子进程页表。
-     * 改完 PDE 必须立刻刷 TLB——否则装载会写进物理 4-8MB 的旧 identity 页。 */
-    task_lock();                      /* 借用期间禁止抢占（见 restore_borrow） */
-    uint32_t save_pde1 = kpd[1];
-    kpd[1] = pt_phys | PTE_P | PTE_RW;
-    paging_switch_cr3(PAGING_PD_ADDR);
-
     /* ---- 2) 装载 ELF（映射 + 拷贝 + 清 bss + W^X） ---- */
     elf_image_t img;
     ewhy = 0;
-    if (elf_load(buf, size, &img, &ewhy) != 0) {
-        spawn_teardown(0, 0, 0, 0, pd_phys, pt_phys);
-        restore_borrow(save_pde1);
-        if(!web) kfree(buf);
+    int load_rc = elf_load(&source.input, pd_phys, &img, &ewhy);
+    release_source(&source);
+    if (load_rc != 0) {
+        paging_user_destroy(pd_phys);
         if (why) *why = (ewhy ? ewhy : "ELF load failed");
         return -4;
     }
 
     /* ---- 3) 用户栈：连续物理页，整块清零后才交出去 ---- */
-    const uint32_t pages = web?32u:USER_STACK_PAGES;
+    const uint32_t stack_pages = web ? 32u : USER_STACK_PAGES;
+    const uint32_t extra = elf_tls_stack_extra(&img.tls);
+    const uint32_t pages = stack_pages + (extra + PAGE_SIZE - 1u) / PAGE_SIZE;
     const uint32_t stack_base = USER_STACK_TOP - pages * PMM_PAGE_SIZE;
+    uint32_t sp = USER_STACK_TOP, tls_tp;
+    if (image_covers_stack(&img, stack_base) ||
+        elf_tls_stack_layout(&img.tls, stack_base + stack_pages * PAGE_SIZE, &sp, &tls_tp) != 0) {
+        spawn_teardown(pd_phys, &img, 0, 0);
+        FAIL(-5, "ELF image overlaps user stack/TLS");
+    }
 
     uint32_t sphys = pmm_alloc_pages(pages);
     if (sphys == 0) {
-        spawn_teardown(&img, stack_base, 0, 0, pd_phys, pt_phys);
-        restore_borrow(save_pde1);
-        if(!web) kfree(buf);
+        spawn_teardown(pd_phys, &img, 0, 0);
         FAIL(-5, "out of physical pages for user stack");
     }
     for (uint32_t k = 0; k < pages; k++) {
-        if (paging_map(stack_base + k * PMM_PAGE_SIZE,
-                       sphys + k * PMM_PAGE_SIZE, PAGING_USR_FLAGS) != 0) {
-            /* 已映射的前 k 页逐页还，剩余 k..pages-1 整块还（对称回滚） */
-            for (uint32_t j = 0; j < k; j++) {
-                paging_unmap(stack_base + j * PMM_PAGE_SIZE);
-                pmm_free_page(sphys + j * PMM_PAGE_SIZE);
-            }
-            pmm_free_pages(sphys + k * PMM_PAGE_SIZE, pages - k);
-            spawn_teardown(&img, 0, 0, 0, pd_phys, pt_phys);
-            restore_borrow(save_pde1);
-            if(!web) kfree(buf);
+        if (paging_user_map(pd_phys, stack_base + k * PAGE_SIZE,
+                            sphys + k * PAGE_SIZE, PTE_RW) != 0) {
+            spawn_teardown(pd_phys, &img, sphys, pages);
             FAIL(-5, "user stack mapping failed");
         }
     }
-    memset((void *)stack_base, 0, pages * PMM_PAGE_SIZE);
+    memset((void *)sphys, 0, pages * PAGE_SIZE);
+    if (tls_tp) elf_tls_populate(&img.tls, tls_tp, sphys + tls_tp - stack_base);
 
     /* ---- 4) argc / argv：argv[0] 是程序名，其后是命令行参数 ---- */
-    uint32_t sp = USER_STACK_TOP;
     uint32_t uargv[EXEC_MAX_ARGV];
     int argc = 0;
     const char *fail_argv = 0;
 
-    sp = ustack_push_str(sp, stack_base, name, x_strlen(name));
+    sp = ustack_push_str(sp, stack_base, sphys, name, x_strlen(name));
     if (sp == 0) fail_argv = "argument list does not fit in user stack";
     else uargv[argc++] = sp;
 
@@ -231,7 +213,7 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
             if (*p == '\0') break;
             const char *tok = p;
             while (*p != '\0' && *p != ' ') p++;
-            sp = ustack_push_str(sp, stack_base, tok, (uint32_t)(p - tok));
+            sp = ustack_push_str(sp, stack_base, sphys, tok, (uint32_t)(p - tok));
             if (sp == 0) {
                 fail_argv = "argument list does not fit in user stack";
                 break;
@@ -248,27 +230,26 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
         if (argv_base < stack_base + 4u || argv_base > USER_STACK_TOP)
             fail_argv = "argument list does not fit in user stack";
         else {
+            uint32_t *argv_store = (uint32_t *)(sphys + argv_base - stack_base);
             for (int i = 0; i < argc; i++)
-                *(uint32_t *)(argv_base + (uint32_t)i * 4u) = uargv[i];
-            *(uint32_t *)(argv_base + (uint32_t)argc * 4u) = 0u;  /* argv[argc] */
+                argv_store[i] = uargv[i];
+            argv_store[argc] = 0u;
             sp = argv_base - 4u;
-            *(uint32_t *)sp = (uint32_t)argc;                     /* esp -> argc */
+            argv_store[-1] = (uint32_t)argc;                      /* esp -> argc */
         }
     }
 
     if (fail_argv != 0) {
-        spawn_teardown(&img, stack_base, sphys, pages, pd_phys, pt_phys);
-        restore_borrow(save_pde1);
-        if(!web) kfree(buf);
+        spawn_teardown(pd_phys, &img, sphys, pages);
         FAIL(-5, fail_argv);
     }
 
     /* ---- 5) 登记成用户进程，把回收账目交给它 ---- */
-    int pid = task_create_process(name, img.entry, sp, pd_phys);
+    uint32_t irq = irq_save_disable();
+    int pid = task_create_process(name, img.entry, sp, pd_phys, tls_tp);
     if (pid < 0) {
-        spawn_teardown(&img, stack_base, sphys, pages, pd_phys, pt_phys);
-        restore_borrow(save_pde1);
-        if(!web) kfree(buf);
+        irq_restore(irq);
+        spawn_teardown(pd_phys, &img, sphys, pages);
         FAIL(-4, "out of process slots");
     }
     task_t *tp = task_find(pid);
@@ -276,13 +257,10 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
         tp->img = img;                    /* 段物理页记账：退出时按账回收 */
         tp->user_stack_phys = sphys;
         tp->user_stack_pages = pages;
-        tp->pt_phys = pt_phys;
         tp->web = web;
     }
 
-    /* ---- 6) 还原内核 PDE[1] 并刷掉装载期间建立的用户映射缓存 ---- */
-    restore_borrow(save_pde1);
-    if(!web) kfree(buf);                            /* 映像已进进程页表，缓冲可以还回去 */
+    irq_restore(irq);
 
     *out_pid = pid;
     return 0;

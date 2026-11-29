@@ -15,7 +15,7 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
-from ref_exfat import Exfat, set_checksum, name_hash  # noqa
+from ref_exfat import Exfat, ExfatError  # noqa
 
 PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, "disk.vhd")
 
@@ -74,16 +74,29 @@ def main():
             ok = False
 
     print("== allocation bitmap (0x81) vs FAT ==")
-    # 走 ref_exfat.Exfat.meta()：规范里这两个字段在紧跟的 0xC0 里
     m81 = fs.meta(0x81)
     m82 = fs.meta(0x82)
     bmp_cluster = None if m81 is None else m81[0]
     upcase_cluster = None if m82 is None else m82[0]
+    bmp = None
     if bmp_cluster is None:
         print("  NO 0x81 bitmap entry  <-- Windows requires it")
         ok = False
     else:
-        bmp = fs.cluster(bmp_cluster)
+        needed = (fs.cluster_count + 7) // 8
+        count = (needed + fs.cluster_size - 1) // fs.cluster_size
+        try:
+            if m81[1] < needed:
+                raise ExfatError("bitmap DataLength shorter than cluster count requires")
+            blocks = fs.chain(bmp_cluster, limit=count)
+            bmp = b"".join(fs.cluster(c) for c in blocks)[:needed]
+            if len(bmp) != needed:
+                raise ExfatError("bitmap FAT chain does not contain enough data")
+        except ExfatError as e:
+            print("  INVALID bitmap: %s" % e)
+            bmp = None
+            ok = False
+    if bmp is not None:
         fat_used, fat_free = set(), set()
         for c in range(2, fs.cluster_count + 2):
             v = fs.fat(c)

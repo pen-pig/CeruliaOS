@@ -16,6 +16,7 @@
 #define ELF_H
 
 #include "types.h"
+#include "pmm.h"
 
 /* ELF32 常量（System V gABI + i386 psABI） */
 #define ELFCLASS32      1u
@@ -24,11 +25,26 @@
 #define EM_386          3u
 #define EV_CURRENT      1u
 #define PT_LOAD         1u
+#define PT_TLS          7u
 #define PF_X            0x1u
 #define PF_W            0x2u
 #define PF_R            0x4u
 
 #define ELF_MAX_SEG     8u      /* 支持的 PT_LOAD 段数上限 */
+#define ELF_TLS_MAX     0x10000u
+
+typedef struct {
+    uint32_t size;
+    const uint8_t *linear;
+    const pmm_frames_t *frames; /* alternative backing for a file snapshot */
+} elf_input_t;
+
+typedef struct {
+    uint32_t phys;       /* kernel-only immutable initialization bytes */
+    uint32_t filesz;
+    uint32_t span;       /* total template size rounded to its alignment */
+    uint32_t align;
+} elf_tls_t;
 
 /* 一次加载的结果：退出/换映像时要能完整回收 */
 typedef struct {
@@ -37,21 +53,32 @@ typedef struct {
     struct {
         uint32_t va;                    /* 起始虚拟地址（页对齐） */
         uint32_t pages;                 /* 页数 */
-        uint32_t phys;                  /* 首物理页（连续分配，便于回收） */
+        pmm_frames_t *frames;           /* physical frames in virtual-page order */
+        uint32_t flags;                 /* final PTE write permission for fork */
     } seg[ELF_MAX_SEG];
     uint32_t nseg;
+    elf_tls_t tls;
 } elf_image_t;
 
 /* 只做头部/程序头表校验，不修改任何状态。合法返回 0，否则非 0，
  * 并通过 *why 给出人可读原因（直接打到 shell / dmesg）。 */
-int elf_validate(const uint8_t *buf, uint32_t size, const char **why);
+int elf_validate(const elf_input_t *input, const char **why);
 
-/* 完整加载：分配物理页、映射、拷文件段、清 bss、按 W^X 收紧权限。
- * img 出参记录回收所需信息。失败时保证"要么全成功，要么不残留"。 */
-int elf_load(const uint8_t *buf, uint32_t size, elf_image_t *img, const char **why);
+/* Load into an inactive new process directory, with no active CR3 switch.
+ * Caller destroys pd on error; all ELF data frames are already freed. */
+int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char **why);
+int elf_clone(const elf_image_t *src, uint32_t pd, elf_image_t *dst);
 
-/* 回收 elf_load 分配的全部资源（页表映射 + 物理页） */
-int elf_unload(const elf_image_t *img);
+/* Release ELF physical frames after the mappings are no longer active. */
+void elf_release(elf_image_t *img);
+
+/* Static i386 local-exec TLS, one module. The stack starts below the
+ * TLS block, which grows toward a thread pointer containing itself. */
+uint32_t elf_tls_stack_extra(const elf_tls_t *tls);
+int elf_tls_stack_layout(const elf_tls_t *tls, uint32_t floor, uint32_t *top, uint32_t *tp);
+void elf_tls_populate(const elf_tls_t *tls, uint32_t tp, uint32_t storage_at_tp);
+int elf_tls_clone(const elf_tls_t *src, elf_tls_t *dst);
+void elf_tls_free(const elf_tls_t *tls);
 
 /* 自检：正常映像 + 各类畸形/越界映像都必须被正确处置 */
 typedef void (*elf_puts_fn)(const char *s);

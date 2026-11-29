@@ -1,4 +1,4 @@
-"""Package the tested BIOS image, data disk, launcher, and license notices."""
+"""Package the tested BIOS/UEFI images, data disk, launcher, and licenses."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -9,6 +9,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 FILES = {
     "os-image.bin": "os-image.bin",
+    "usb-image.bin": "usb-image.bin",
+    "docs/USB_BOOT.md": "USB_BOOT.md",
     "disk.img": "disk.vhd",
     "tools/gen_diskimg.py": "gen_diskimg.py",
     "tools/make_vhd.py": "make_vhd.py",

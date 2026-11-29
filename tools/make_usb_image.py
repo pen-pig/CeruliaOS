@@ -360,12 +360,16 @@ def check_image(path, require_x64=False, kernel_source=None):
             elif not any(data[:4096]):
                 problems.append('KERNEL.BIN first 4KB are all zero')
             else:
-                # 与源内核逐字节比对（KERNEL.BIN 是裸二进制，不是 ELF）
-                src = kernel_source if kernel_source is not None else os.path.join(ROOT, 'kernel.bin')
-                if os.path.isfile(src):
-                    with open(src, 'rb') as f:
+                # External images must not be compared with a different
+                # checkout's kernel. Compare their own BIOS and EFI paths.
+                with open(path, 'rb') as f:
+                    f.seek(KERNEL_LBA * SECTOR)
+                    if f.read(ksectors * SECTOR) != data:
+                        problems.append('EFI KERNEL.BIN differs from BIOS kernel payload')
+                if kernel_source is not None:
+                    with open(kernel_source, 'rb') as f:
                         if f.read() != data:
-                            problems.append('KERNEL.BIN content != kernel.bin')
+                            problems.append('KERNEL.BIN differs from the requested kernel source')
         e = v.lookup('EFI')
         if e is None:
             problems.append('EFI directory not found')
@@ -437,25 +441,12 @@ def main():
     # STAGE2_LBA 读 stage2，stage2 再从 KERNEL_LBA 读内核，所以整段照抄即可。
     payload = os_image[SECTOR:]
     kernel_img = payload[STAGE2_SECTORS * SECTOR:]     # 单独取内核（给 ESP 用）
-    if len(kernel_img) != len(kernel):
-        print("WARN: kernel.bin (%d) != os-image kernel (%d); using os-image copy"
-              % (len(kernel), len(kernel_img)))
-        kernel = kernel_img
-
-    # uefi/esp/kernel.bin 是 tests/test_uefi3.py（OVMF 用例）要用的**第二份**
-    # 内核，它自己按目录拼 ESP。这份和 kernel.bin 不同步时 uefi3 一上来就判
-    # STALE 直接红——而 ninja 里只有 make_usb 这条规则会自动跑到这里，所以
-    # 顺手同步，别让"改了内核但没手拷"变成一次假故障。
-    esp_kern = os.path.join(ROOT, "uefi", "esp", "kernel.bin")
-    if os.path.isdir(os.path.dirname(esp_kern)):
-        cur = open(esp_kern, 'rb').read() if os.path.isfile(esp_kern) else b''
-        if cur != kernel:
-            with open(esp_kern, 'wb') as f:
-                f.write(kernel)
-            print("   synced uefi/esp/kernel.bin (%d bytes)" % len(kernel))
+    if kernel_img != kernel:
+        print("kernel.bin differs from the BIOS payload; use matching build outputs")
+        return 2
 
     ksectors = struct.unpack_from('<H', vbr, 0x1FC)[0]
-    if ksectors == 0 or ksectors > KERNEL_MAX_SECTORS:
+    if ksectors == 0 or ksectors > KERNEL_MAX_SECTORS or ksectors * SECTOR != len(kernel):
         print("kernel sector field at 0x1FC is %d (max %d) - refusing to build"
               % (ksectors, KERNEL_MAX_SECTORS))
         return 2
@@ -493,7 +484,21 @@ def main():
 
     with open(args.out, 'wb') as f:
         f.write(img)
-    check_image(args.out, require_x64=bool(efi_x64))
+    check_image(args.out, require_x64=bool(efi_x64), kernel_source=args.kernel)
+    # Only the normal project build updates the loose ESP used by the UEFI
+    # harness. An alternate output must not change production build files.
+    def project_output(path, name):
+        return os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(
+            os.path.join(ROOT, name)))
+
+    if project_output(args.out, "usb-image.bin") and project_output(args.kernel, "kernel.bin"):
+        esp_kern = os.path.join(ROOT, "uefi", "esp", "kernel.bin")
+        if os.path.isdir(os.path.dirname(esp_kern)):
+            cur = open(esp_kern, 'rb').read() if os.path.isfile(esp_kern) else b''
+            if cur != kernel:
+                with open(esp_kern, 'wb') as f:
+                    f.write(kernel)
+                print("   synced uefi/esp/kernel.bin (%d bytes)" % len(kernel))
     print("OK %s: %d bytes (%d sectors)" % (args.out, len(img), total))
     print("   legacy: MBR(LBA0) -> boot sector(LBA%d) -> stage2(LBA1..%d)"
           " -> kernel(LBA%d..%d)"

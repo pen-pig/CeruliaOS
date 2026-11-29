@@ -30,10 +30,10 @@
      - **绝不**出现 controller ready / ns0 nsid / registered as drive
      - setdrive 16 必须报 "no filesystem found"（块层里根本没有这块盘）
 
-QEMU 侧已实测的关键事实（别凭记忆改，见 temp/probe_bar.py）：
+QEMU 侧的 BIOS 用例：
   - `-device nvme` 的 BAR0 标称 **64 位**，但 SeaBIOS 把它分配在 0xFEBF0000
-    （4GB 以下）→ 32 位无 PAE 照样能映射。判据必须是"基址 >= 4GB 才拒绝"，
-    不能写成"类型是 64 位就拒绝"（那样会误拒，且测不出来）。
+    （4 GiB 以下），无 PAE 也能用。UEFI 的高位 BAR 另见
+    test_storage_power.py 的 nvme-high 用例。
   - QEMU nvme 的 CAP: ver=1.4、mqes=2048、dstrd=0、to=15。
   - Identify Controller 报的 NN 是个大值（>=16），NSID 要顺序试探；
     只有 NSID=1 真的存在，其余 Identify 返回 nsze=0 被跳过。

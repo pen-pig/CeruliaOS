@@ -15,9 +15,6 @@
 
 #include "types.h"
 
-/* 单个 ELF 映像的最大字节数。受内核堆（384KB）限制：ELF 要先整块读进
- * 内核缓冲才能解析程序头。将来有了按段流式读取就不再需要这个上限。 */
-#define EXEC_MAX_IMAGE   (64u * 1024u)
 struct web_ipc;
 int exec_webjs(struct web_ipc *ipc,int *out_pid);
 
@@ -34,7 +31,7 @@ int exec_webjs(struct web_ipc *ipc,int *out_pid);
  * 返回：>=0 为用户程序退出码；负值含义：
  *   -1 参数错误 / 文件系统未挂载
  *   -2 文件不存在或读取失败
- *   -3 文件过大或内核堆不足
+ *   -3 文件尺寸超过读取接口能表示的范围，或读入用的物理页不足
  *   -4 ELF 校验/装载失败（非法 ELF、越界段、页不足）
  *   -5 用户栈建立失败（命令行过长或映射失败）
  */

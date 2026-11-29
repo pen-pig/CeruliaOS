@@ -8,18 +8,15 @@
  *
  * 为什么需要它：现代笔记本的内置盘基本都是 NVMe，AHCI/SATA 通路看不到它。
  *
- * 32 位无 PAE 的硬约束（fail closed）：
- *   NVMe 的 BAR0 通常声明成 **64 位 MMIO**，但固件多半把它分配在 4GB 以下
- *   （QEMU 实测 0xfebf0000）。判据因此是"基址 >= 4GB 才拒绝"，而不是
- *   "类型是 64 位就拒绝"——后者会误拒完全可用的控制器。
+ * BAR0 在 4 GiB 以上时复用临时 PAE 窗口。低位 BAR 不要求 PAE。
  *
  * 缓冲：队列/Identify/数据全部静态落在 .bss（19MB 区，identity 映射
  *   == 物理地址），NVMe 直接拿内核地址当物理地址用，无需 bounce。
  *   队列基址必须按内存页（4KB）对齐，故一律 aligned(4096)。
  *
  * 简化（教学 OS，够用即止）：
- *   - 只认 512 字节逻辑块（LBADS==9），其它 LBA 格式 fail closed；
- *   - 单条命令只传一个扇区（512B），PRP1 单页即可，**永不走 PRP List**；
+ *   - 支持无元数据的 512B 和 4096B 原生逻辑块；
+ *   - 单条命令最多传一页，PRP1 单页即可，**永不走 PRP List**；
  *   - 轮询完成队列，不接中断、不接 MSI-X（与 AHCI/网络栈一致）；
  *   - 只初始化第一个控制器，其余打日志跳过。
  */
@@ -50,12 +47,14 @@ int nvme_ns_count(void);
 /* ns 是否在线（越界返回 0） */
 int nvme_ns_present(uint8_t ns);
 
-/* namespace 总逻辑块数（512B/块）。未上线/越界返回 0（fail closed）。 */
+/* 容量以 512B 单位暴露；原生设备 LBA 大小单独查询。 */
 uint32_t nvme_ns_sectors(uint8_t ns);
+uint32_t nvme_ns_lba_size(uint8_t ns);
 
-/* 单扇区（512B）读/写，对齐 ahci_read_sector 的调用形态。
- * 返回 0 成功，-1 失败。ns 越界 / 不在线 / LBA 越界直接失败（fail closed）。 */
-int nvme_read_sector(uint8_t ns, uint32_t lba, uint8_t *buffer);
-int nvme_write_sector(uint8_t ns, uint32_t lba, const uint8_t *buffer);
+/* Block-layer lock must cover the whole transfer (including 4Kn RMW).
+ * lba/count are in 512B units. Return 0 on success, -1 on failure. */
+int nvme_read_sectors(uint8_t ns, uint32_t lba, uint32_t count, uint8_t *buffer);
+int nvme_write_sectors(uint8_t ns, uint32_t lba, uint32_t count, const uint8_t *buffer);
+int nvme_flush(uint8_t ns);
 
 #endif

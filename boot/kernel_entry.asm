@@ -453,21 +453,8 @@ syscall_entry:
     pop fs
     pop es
     pop ds
-    ; defensive: when returning to ring3 force user data segments.
-    ; A task may have started with stale/null selectors; the pops
-    ; above would restore them verbatim and the next user memory
-    ; access faults. CS sits right after EIP in the iret frame.
-    ; This is an interrupt ABI, not a cdecl call. Only EAX may change.
-    test byte [esp + 4], 3
-    jz .sys_ring0_out
-    push edx
-    mov dx, 0x23
-    mov ds, dx
-    mov es, dx
-    mov fs, dx
-    mov gs, dx
-    pop edx
-.sys_ring0_out:
+    ; Initial entry loads flat selectors. Subsequent traps preserve the
+    ; caller's selectors, including native TLS in GS.
     iret
 
 .return_to_kernel:

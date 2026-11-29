@@ -14,15 +14,17 @@
  * 红线落实：
  *  - 认领 fail closed：MSC 接口 + 一对 bulk 端点 + 已配置，缺一不注册。
  *  - LBA/扇区数来自 READ CAPACITY，是不可信输入：读写下界夹紧、越界拒绝。
- *  - STALL 恢复：BOT Reset + 两端点 ClearFeature(HALT) + toggle 清零，
- *    一笔命令只恢复重试一次，再失败立即返回错误（不无限重试）。
+ *  - STALL 恢复：BOT Reset + 两端点 ClearFeature(HALT) + toggle 清零。
+ *    读命令至多重试一次；写结果不明时恢复传输但不重放写命令。
  *  - 不在 IRQ/关中断上下文调用（bulk 传输依赖 g_pit_ticks 超时，同键盘的
  *    教训）；FS/块层调用点都在任务上下文，天然满足。
  */
 #include "usbmsc.h"
 #include "usbenum.h"
 #include "usbhc.h"
-#include "isr.h"
+#include "xhci.h"
+#include "irqflags.h"
+#include "task.h"
 #include "dmesg.h"
 
 /* ---------- 手写格式化（与 usbenum.c 同风格） ---------- */
@@ -60,6 +62,42 @@ typedef struct {
 
 static msc_dev_t g_msc[USBMSC_MAX_DEV];
 static int       g_msc_n = 0;
+static int topology_busy;
+static wait_queue_t topology_wait = {-1};
+
+int usbmsc_try_lock(void) {
+    uint32_t irq=irq_save_disable();
+    int ok=!topology_busy;
+    if(ok)topology_busy=1;
+    irq_restore(irq);
+    return ok;
+}
+
+static void lock_io(void) {
+    uint32_t irq=irq_save_disable();
+    while(topology_busy){
+        task_sleep(&topology_wait,2);
+        asm volatile("cli" ::: "memory");
+    }
+    topology_busy=1;
+    irq_restore(irq);
+}
+
+void usbmsc_unlock(void) {
+    uint32_t irq=irq_save_disable();
+    topology_busy=0;
+    task_wake_all(&topology_wait);
+    irq_restore(irq);
+}
+
+void usbmsc_detach(const struct usb_device *d) {
+    for(int i=0;i<g_msc_n;i++)
+        if(g_msc[i].d==d && g_msc[i].ready){
+            g_msc[i].ready=0;
+            g_msc[i].d=NULL;
+            dmesg_write("USB-MSC: storage detached; drive not reused this boot");
+        }
+}
 
 /* ---------- BOT 底层 ---------- */
 
@@ -78,6 +116,7 @@ static int bot_command(msc_dev_t *u, const uint8_t *cb, int cblen,
     const usb_dev_t *d = u->d;
     uint8_t cbw[31];
     uint8_t csw[13];
+    int act=0, phase=0;
 
     u->tag++;
 
@@ -98,23 +137,22 @@ static int bot_command(msc_dev_t *u, const uint8_t *cb, int cblen,
     for (int i = 0; i < cblen && i < 16; i++) cbw[15 + i] = cb[i];
 
     if (usbhc_bulk_xfer(&d->bus, d->addr, d->msc_ep_out, cbw, 31,
-                        (int)d->msc_ep_out_mps, NULL) != 0)
+                        (int)d->msc_ep_out_mps, &act) != 0 || act != 31)
         return -1;
 
     /* ---- 数据阶段（长度精确 = dCBWDataTransferLength） ---- */
     if (datalen > 0) {
         uint8_t ep = dir_in ? d->msc_ep_in : d->msc_ep_out;
         int mps = (int)(dir_in ? d->msc_ep_in_mps : d->msc_ep_out_mps);
-        int act = 0;
         if (usbhc_bulk_xfer(&d->bus, d->addr, ep, data, (int)datalen,
-                            mps, &act) != 0)
+                            mps, &phase) != 0)
             return -1;
     }
 
     /* ---- CSW（13 字节） ---- */
     for (int i = 0; i < 13; i++) csw[i] = 0;
     if (usbhc_bulk_xfer(&d->bus, d->addr, d->msc_ep_in, csw, 13,
-                        (int)d->msc_ep_in_mps, NULL) != 0)
+                        (int)d->msc_ep_in_mps, &act) != 0 || act != 13)
         return -1;
 
     /* 签名/tag 校验：错位/相位错误直接按传输失败处理 */
@@ -125,31 +163,45 @@ static int bot_command(msc_dev_t *u, const uint8_t *cb, int cblen,
     if (ctag != u->tag) return -1;
 
     uint8_t st = csw[12];
-    if (st == 0x00u) return 0;
+    uint32_t residue=(uint32_t)csw[8]|((uint32_t)csw[9]<<8)|
+                     ((uint32_t)csw[10]<<16)|((uint32_t)csw[11]<<24);
+    if(residue>datalen)return -1;
+    if (st == 0x00u) {
+        /* REQUEST SENSE can return a shorter actual record. This path
+         * only clears Unit Attention; it never exports partial data. */
+        if(cb[0]==0x03u && phase>=8 && (uint32_t)phase==datalen-residue)return 0;
+        return !residue && (uint32_t)phase==datalen ? 0 : -1;
+    }
     if (st == 0x01u) return 1;                     /* 命令失败：可 REQUEST SENSE */
     return -1;                                     /* 0x02 相位错误 */
 }
 
 /* STALL/失败恢复：BOT Reset + 两端点 ClearFeature(HALT) + toggle 清零 */
-static void bot_reset_recovery(const msc_dev_t *u) {
+static int bot_reset_recovery(const msc_dev_t *u) {
     const usb_dev_t *d = u->d;
     uint8_t rst[8]  = {0x21, 0xFF, 0x00, 0x00,
                        (uint8_t)(d->msc_if & 0xFFu), 0x00, 0x00, 0x00};
     uint8_t cin[8]  = {0x02, 0x01, 0x00, 0x00, d->msc_ep_in,  0x00, 0x00, 0x00};
     uint8_t cout[8] = {0x02, 0x01, 0x00, 0x00, d->msc_ep_out, 0x00, 0x00, 0x00};
-    (void)usbhc_control_xfer(&d->bus, d->addr, 0, rst, 0, NULL, 0, NULL);
-    (void)usbhc_control_xfer(&d->bus, d->addr, 0, cin, 0, NULL, 0, NULL);
-    (void)usbhc_control_xfer(&d->bus, d->addr, 0, cout, 0, NULL, 0, NULL);
+    if(usbhc_control_xfer(&d->bus,d->addr,0,rst,0,NULL,0,NULL)!=0 ||
+       usbhc_control_xfer(&d->bus,d->addr,0,cin,0,NULL,0,NULL)!=0 ||
+       usbhc_control_xfer(&d->bus,d->addr,0,cout,0,NULL,0,NULL)!=0)return -1;
     usbhc_bulk_tog_reset(&d->bus, d->addr);
+    return 0;
 }
 
 /* 带一次恢复重试的 BOT 命令封装 */
 static int bot_command_retry(msc_dev_t *u, const uint8_t *cb, int cblen,
                              uint8_t *data, uint32_t datalen, int dir_in) {
     int r = bot_command(u, cb, cblen, data, datalen, dir_in);
-    if (r == 0) return 0;
+    if (r >= 0) return r;  /* ordinary SCSI failure does not reset endpoints */
+    if(datalen && !dir_in){
+        /* Recover transport, but do not replay an uncertain write. */
+        (void)bot_reset_recovery(u);
+        return -1;
+    }
     /* 恢复一次：BOT Reset 清两端点 HALT + toggle 归零，然后重发 */
-    bot_reset_recovery(u);
+    if(bot_reset_recovery(u)!=0)return -1;
     return bot_command(u, cb, cblen, data, datalen, dir_in);
 }
 
@@ -227,6 +279,14 @@ static int scsi_write10_multi(msc_dev_t *u, uint32_t lba, uint32_t count,
 static int scsi_test_ready(msc_dev_t *u) {
     uint8_t cb[6] = {0x00, 0, 0, 0, 0, 0};
     int r = bot_command_retry(u, cb, 6, NULL, 0, 1);
+    if(r==1){
+        /* Real media commonly reports Unit Attention on the first TUR
+         * after enumeration. Consume its sense data before retrying. */
+        const uint8_t req[6]={0x03,0,0,0,18,0};
+        uint8_t sense[18];
+        if(bot_command_retry(u,req,6,sense,sizeof(sense),1)==0)
+            r=bot_command_retry(u,cb,6,NULL,0,1);
+    }
     return (r == 0) ? 0 : -1;
 }
 
@@ -254,7 +314,14 @@ int usbmsc_init(void) {
          *（EHCI）恒为 512。早先这里硬编码"必须 64"，结果高速 U 盘（mps=512）
          * 被静默拒掉——认领不了又不报错，最难受的那种失败。真正的"这条总线
          * 支不支持这个 mps"由传输层（usbhc_bulk_xfer -> uhci/ehci）判定。 */
-        if (!msc_mps_ok(d->msc_ep_in_mps) || !msc_mps_ok(d->msc_ep_out_mps))
+        if (d->bus.hc==USBHC_XHCI) {
+            unsigned speed=xhci_device_speed(d->bus.ctl,d->bus.port);
+            if((speed==4 && d->msc_ss_companions!=3u) ||
+               xhci_configure_bulk(d->bus.ctl,d->bus.port,
+                   d->msc_ep_in,d->msc_ep_in_mps,speed==4?d->msc_in_burst:0,
+                   d->msc_ep_out,d->msc_ep_out_mps,speed==4?d->msc_out_burst:0)!=0)
+                continue;
+        } else if (!msc_mps_ok(d->msc_ep_in_mps) || !msc_mps_ok(d->msc_ep_out_mps))
             continue;
 
         msc_dev_t *u = &g_msc[g_msc_n];
@@ -286,12 +353,6 @@ int usbmsc_init(void) {
             u->d = NULL;
             continue;
         }
-        /* scsi_read_capacity 已经在函数里拒绝了容量未知哨兵与非 512 块，
-         * 走到这里 blksize 必为 512 且 sectors >= 1。下面两行只是纵深
-         * 防御（万一将来有人放宽上面的检查），**不能**当成把非法值
-         * "修正"成合法值的手段 —— 夹紧成 1 扇区恰恰是原来那个 bug。 */
-        if (blksize == 0u) blksize = 512u;
-        if (sectors < 1u) sectors = 1u;
         u->sectors = sectors;
         u->ready = 1;
         g_msc_n++;
@@ -311,6 +372,7 @@ int usbmsc_init(void) {
         m_str(line, &n, lim, " blksize=");
         m_dec(line, &n, lim, blksize);
         m_str(line, &n, lim, " ready");
+        if(d->bus.hc==USBHC_XHCI)m_str(line,&n,lim," via xHCI");
         m_emit(line, n, lim);
     }
 
@@ -336,13 +398,17 @@ int usbmsc_count(void) {
 
 int usbmsc_present(uint8_t unit) {
     if (unit >= (uint8_t)USBMSC_MAX_DEV) return 0;
-    return (g_msc[unit].d && g_msc[unit].ready) ? 1 : 0;
+    uint32_t irq=irq_save_disable();
+    const usb_dev_t *d=g_msc[unit].d;
+    int ok=d && g_msc[unit].ready && (d->bus.hc!=USBHC_XHCI ||
+                                      xhci_storage_present(d->bus.ctl,d->bus.port));
+    irq_restore(irq);
+    return ok;
 }
 
 /* U 盘总扇区数（512B）。未在线返回 0（fail closed）。 */
 uint32_t usbmsc_sectors(uint8_t unit) {
-    if (unit >= (uint8_t)USBMSC_MAX_DEV) return 0;
-    if (!g_msc[unit].d || !g_msc[unit].ready) return 0;
+    if (!usbmsc_present(unit)) return 0;
     return g_msc[unit].sectors;
 }
 
@@ -354,23 +420,48 @@ int usbmsc_write_sector(uint8_t unit, uint32_t lba, const uint8_t *buffer) {
     return usbmsc_write_sectors(unit, lba, 1, buffer);
 }
 
-/* 多扇区读写：单条 READ/WRITE(10) 完成，LBA 范围整体越界检查 */
+/* The ATA layer may issue multi-sector requests even to an older USB
+ * backend that has only a one-sector bounce buffer. Split here. */
+static int storage_io(uint8_t unit,uint32_t lba,uint32_t count,const void *buffer,int writing) {
+    if (count == 0) return 0;
+    if (unit >= (uint8_t)USBMSC_MAX_DEV || !buffer || count>0x7fffffu) return -1;
+    lock_io();
+    msc_dev_t *u = &g_msc[unit];
+    int rc=-1;
+    if(!usbmsc_present(unit) || lba>=u->sectors || count>u->sectors-lba)goto done;
+    uint32_t batch=u->d->bus.hc==USBHC_XHCI?32u:1u;
+    const uint8_t *data=buffer;
+    while(count){
+        uint32_t n=count>batch?batch:count;
+        int ret=writing?scsi_write10_multi(u,lba,n,data):
+                         scsi_read10_multi(u,lba,n,(uint8_t *)data);
+        if(ret!=0)goto done;
+        lba+=n; count-=n; data+=n*512u;
+    }
+    rc=0;
+done:
+    usbmsc_unlock();
+    return rc;
+}
+
 int usbmsc_read_sectors(uint8_t unit, uint32_t lba, uint32_t count,
                         uint8_t *buffer) {
-    if (count == 0) return 0;
-    if (unit >= (uint8_t)USBMSC_MAX_DEV) return -1;
-    msc_dev_t *u = &g_msc[unit];
-    if (!u->d || !u->ready || !buffer) return -1;
-    if (lba >= u->sectors || u->sectors - lba < count) return -1;
-    return scsi_read10_multi(u, lba, count, buffer);
+    return storage_io(unit,lba,count,buffer,0);
 }
 
 int usbmsc_write_sectors(uint8_t unit, uint32_t lba, uint32_t count,
                          const uint8_t *buffer) {
-    if (count == 0) return 0;
-    if (unit >= (uint8_t)USBMSC_MAX_DEV) return -1;
-    msc_dev_t *u = &g_msc[unit];
-    if (!u->d || !u->ready || !buffer) return -1;
-    if (lba >= u->sectors || u->sectors - lba < count) return -1;
-    return scsi_write10_multi(u, lba, count, buffer);
+    return storage_io(unit,lba,count,buffer,1);
+}
+
+int usbmsc_flush(uint8_t unit) {
+    lock_io();
+    int rc=-1;
+    if (usbmsc_present(unit)) {
+        /* SYNCHRONIZE CACHE(10), IMMED=0 and count=0 (all data). */
+        const uint8_t cb[10]={0x35};
+        rc=bot_command_retry(&g_msc[unit],cb,sizeof(cb),NULL,0,1)==0?0:-1;
+    }
+    usbmsc_unlock();
+    return rc;
 }

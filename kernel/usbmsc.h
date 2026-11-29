@@ -3,7 +3,7 @@
  *
  * 目标：U 盘（usb-storage）在内核进保护模式后依然可用。
  * 引导阶段靠 BIOS 的 INT 13h USB 仿真；一旦进内核，那条通路就没了——
- * 内核必须自己通过 UHCI 的 bulk 端点走 BOT（Bulk-Only Transport）发 SCSI
+ * 内核通过 UHCI/EHCI/xHCI 的 bulk 端点走 BOT（Bulk-Only Transport）发 SCSI
  * 命令，才能读写 U 盘。这是 H1c"从 U 盘启动还能日用"的最后一环。
  *
  * 分层（与 ahci.c 同模式）：
@@ -39,6 +39,13 @@ int usbmsc_init(void);
 /* 已认领的 U 盘数 */
 int usbmsc_count(void);
 
+/* The topology worker holds this guard while touching controller state or
+ * retiring a slot. Block I/O holds it across an entire BOT command. */
+struct usb_device;
+int usbmsc_try_lock(void);
+void usbmsc_unlock(void);
+void usbmsc_detach(const struct usb_device *d);
+
 /* unit 是否在线（越界返回 0） */
 int usbmsc_present(uint8_t unit);
 
@@ -49,9 +56,9 @@ uint32_t usbmsc_sectors(uint8_t unit);
  * 返回 0 成功，-1 失败。unit 越界 / 不在线 / LBA 越界直接失败。 */
 int usbmsc_read_sector(uint8_t unit, uint32_t lba, uint8_t *buffer);
 int usbmsc_write_sector(uint8_t unit, uint32_t lba, const uint8_t *buffer);
-/* 多扇区读/写：一条 READ/WRITE(10) 传完（count 上限受 BOT 缓冲约束，
- * 超大请求由调用方分段）。count==0 直接成功；任一扇区越界整体失败。 */
+/* 多扇区读/写：按各控制器的 BOT 缓冲分段。越界整笔拒绝。 */
 int usbmsc_read_sectors(uint8_t unit, uint32_t lba, uint32_t count, uint8_t *buffer);
 int usbmsc_write_sectors(uint8_t unit, uint32_t lba, uint32_t count, const uint8_t *buffer);
+int usbmsc_flush(uint8_t unit);
 
 #endif

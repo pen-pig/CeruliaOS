@@ -78,6 +78,8 @@ void     pci_write_dword(uint8_t bus, uint8_t dev, uint8_t func,
 
 /* 常用字段的便捷读取（内部做移位/掩码，调用方不必自己算） */
 uint16_t pci_read_word(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset);
+void     pci_write_word(uint8_t bus, uint8_t dev, uint8_t func,
+                        uint8_t offset, uint16_t value);
 uint8_t  pci_read_byte(uint8_t bus, uint8_t dev, uint8_t func, uint8_t offset);
 
 /* 已知设备的可读名称（识别不了时返回 "unknown device"） */

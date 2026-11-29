@@ -46,6 +46,7 @@ extern void system_reboot(void);
 #include "serial.h"
 #include "tty.h"
 #include "user.h"
+#include "task.h"
 
 /* 前置声明：定义顺序在调用之后（gw_spawn_app / gw_demo 使用） */
 void gw_redraw_region(int x, int y, int w, int h);
@@ -1066,34 +1067,47 @@ static unsigned long gw_dispatch_cnt = 0;
 static int gw_dirty = 1;
 static int gw_taskbar_dirty = 0;   /* 任务栏局部重绘请求（时钟分钟变化/交互时用） */
 
-/* 桌面图标：5 个系统应用 + 7 个游戏 + 浏览器（追加末尾，既有索引不变） */
-#define GW_DESK_ICONS 13
+/* Chromium 是桌面快捷方式，不是内置 Browser；既有图标和菜单索引不变。 */
+enum { GW_DESK_CHROMIUM = 13, GW_DESK_ICONS };
 static const char *gw_desktop_icon_names[GW_DESK_ICONS] = {
     "This PC", "Recycle Bin", "Notepad", "Terminal", "Paint",
-    "Guess", "TicTac", "Snake", "2048", "Mines", "RPS", "Memory", "Browser"
+    "Guess", "TicTac", "Snake", "2048", "Mines", "RPS", "Memory", "Browser",
+    "Chromium"
 };
-/* app>=0 启动应用；app==-1 启动 games 游戏（编号取 game 列） */
-static int gw_desktop_icon_app[GW_DESK_ICONS] = { 0, 0, 1, 6, 7, -1, -1, -1, -1, -1, -1, -1, 8 };
-static int gw_desktop_icon_game[GW_DESK_ICONS] = { 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0 };
+/* Chromium 单独分派；其余 app>=0 启动内置应用，app==-1 启动游戏。 */
+static const int gw_desktop_icon_app[GW_DESK_ICONS] = { 0, 0, 1, 6, 7, -1, -1, -1, -1, -1, -1, -1, 8, -1 };
+static const int gw_desktop_icon_game[GW_DESK_ICONS] = { 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0, 0 };
 static uint32_t gw_desktop_icon_col[GW_DESK_ICONS] = {
     0x0078D7u, 0x8A9BA8u, 0xF5B800u, 0x00CC44u, 0xE95420u,
-    0xFF6A00u, 0x9C27B0u, 0x4CAF50u, 0xFF9800u, 0x607D8Bu, 0xE91E63u, 0x3F51B5u, 0x00A2E8u
+    0xFF6A00u, 0x9C27B0u, 0x4CAF50u, 0xFF9800u, 0x607D8Bu, 0xE91E63u, 0x3F51B5u, 0x00A2E8u,
+    0x4285F4u
 };
+
+static int gw_desktop_icon_allowed(int idx)
+{
+    return idx == GW_DESK_CHROMIUM ? user_signed_in() :
+           !user_confined() || gw_app_allowed(gw_desktop_icon_app[idx]);
+}
 
 /* 正方形图标框：box = 图标 + 名称区，4 列网格，随 GFX_W/GFX_H 缩放 */
 static int gw_desktop_icon_rect(int idx, int *ix, int *iy, int *iw, int *ih)
 {
+    if (!gw_desktop_icon_allowed(idx)) return 0;
     int icon_sz = gw_scale_x(40);                        /* 320:20, 640:40 */
     int box = icon_sz + 26;                              /* 正方形（图标 40 + 名称区 26） */
     int gap = gw_scale_x(8);
     int cols = 4;
     int x0 = gw_scale_x(8) + gw_desktop_left();          /* GNOME：避开左侧 Dock */
     int y0 = gw_desktop_top() + gw_scale_y(10);          /* GNOME 顶栏下移，避开顶部栏 */
+    int rows = (GW_DESK_ICONS + cols - 1) / cols;
+    int step_y = box + gap;
+    int fit_y = (gw_desktop_bottom() - y0) / rows;
+    if (fit_y < step_y) step_y = fit_y;                  /* 320x200 下也留出最后一行 */
     int row = idx / cols, col = idx % cols;
     *ix = x0 + col * (box + gap);
-    *iy = y0 + row * (box + gap);
-    *iw = box; *ih = box;
-    if (*iy + box > gw_desktop_bottom()) return 0;
+    *iy = y0 + row * step_y;
+    *iw = box; *ih = step_y < box ? step_y : box;
+    if (*ih < icon_sz + 22 || *iy + *ih > gw_desktop_bottom()) return 0;
     return 1;
 }
 
@@ -1167,7 +1181,6 @@ static void gw_icon_name_lines(const char *name, char *l1, char *l2)
 
 static void gw_draw_desktop_icon(int idx, int mx, int my)
 {
-    if (user_confined() && !gw_app_allowed(gw_desktop_icon_app[idx])) return;
     int ix, iy, iw, ih;
     if (!gw_desktop_icon_rect(idx, &ix, &iy, &iw, &ih)) return;
     gw_dmg_add(ix, iy, iw, ih);       /* hover 高亮局部重绘：登记图标矩形 */
@@ -1184,7 +1197,8 @@ static void gw_draw_desktop_icon(int idx, int mx, int my)
 
     /* 名称：1x 两行、深色背景条 + 白字高对比 */
     char l1[16], l2[16];
-    gw_icon_name_lines(gw_desktop_icon_names[idx], l1, l2);
+    gw_icon_name_lines(idx == GW_DESK_CHROMIUM && iw < 64 ? "Chrom ium" :
+                       gw_desktop_icon_names[idx], l1, l2);
     int w1 = gw_strlen(l1), w2 = gw_strlen(l2);
     uint32_t bgc = hover ? gw_accent_dark : 0x202020u;
     int ny = iy + sz + 4;                               /* 名称区起点（图标下方） */
@@ -2718,6 +2732,74 @@ void gw_launch_app(int idx)
     gw_spawn_app(idx);
 }
 
+static int gw_chromium_pid;
+static int gw_chromium_missing;
+
+static void gw_chromium_status_draw(gw_window_t *w)
+{
+    int x = gw_ox(w) + 6, y = gw_oy(w) + 8;
+    gfx_draw_text(x, y, gw_chromium_missing ? "Native Chromium not installed." :
+                  "Could not start Chromium.", 0x00, 0x0F);
+    gfx_draw_text(x, y + 14, user_confined() ? "Home directory: CHROMIUM.ELF" :
+                  "Data volume: /CHROMIUM.ELF", 0x00, 0x0F);
+    gfx_draw_text(x, y + 28, "Requires a static Cerulia i386 ELF.", 0x00, 0x0F);
+}
+
+static void gw_chromium_status_key(gw_window_t *w, int key)
+{
+    if (key == 0x1B) gw_close(w);
+}
+
+static void gw_launch_chromium(void)
+{
+    if (!user_signed_in()) return;
+    shell_reap_background();
+    if (gw_chromium_pid > 0 && task_find(gw_chromium_pid)) return;
+
+    /* Absolute path, independent of the terminal's current directory.
+     * Never fall back to an admin's installation when running as a confined user. */
+    static const char suffix[] = "/CHROMIUM.ELF";
+    char path[USER_HOME_SIZE + sizeof(suffix)];
+    const char *home = user_confined() ? user_home() : "";
+    int n = 0;
+    while (home[n]) { path[n] = home[n]; n++; }
+    for (unsigned int i = 0; i < sizeof(suffix); i++) path[n + i] = suffix[i];
+
+    uint32_t size;
+    uint8_t is_dir;
+    gw_chromium_missing = fs_stat(path, &size, &is_dir) != 0;
+    gw_chromium_pid = gw_chromium_missing || is_dir || !size ? -1 :
+                      shell_launch_background("Chromium", path, 0);
+
+    gw_window_t *status = NULL;
+    for (int i = 0; i < GW_MAX_WINDOWS; i++) {
+        if (gw_windows[i].used && gw_windows[i].draw == gw_chromium_status_draw) {
+            status = &gw_windows[i];
+            break;
+        }
+    }
+    if (gw_chromium_pid > 0) {
+        if (status) gw_close(status);
+        serial_write("DESKTOP: Chromium native executable started\n");
+        return;
+    }
+    if (status) {
+        gw_restore(status);
+    } else {
+        int width = 288, height = 64;
+        int x = gw_desktop_left() + (gw_desktop_right() - gw_desktop_left() - width) / 2;
+        int y = gw_desktop_top() + (gw_desktop_bottom() - gw_desktop_top() - height) / 2;
+        status = gw_create("Chromium", x, y, width, height, GW_F_MOVABLE | GW_F_NO_MIN);
+        if (status) {
+            status->draw = gw_chromium_status_draw;
+            status->key = gw_chromium_status_key;
+        }
+    }
+    gw_dirty = 1;
+    serial_write(gw_chromium_missing ? "DESKTOP: native Chromium not installed\n" :
+                 "DESKTOP: could not start native Chromium\n");
+}
+
 /* ==================================================================
  * 开始菜单鼠标
  * ================================================================== */
@@ -2940,7 +3022,9 @@ void gw_handle_mouse(int mx, int my, int buttons)
                         uint32_t now = gw_now();
                         if (i == last_ico_idx && now - last_ico_tick < 400) {
                             last_ico_idx = -1;
-                            if (gw_desktop_icon_app[i] >= 0)
+                            if (i == GW_DESK_CHROMIUM)
+                                gw_launch_chromium();
+                            else if (gw_desktop_icon_app[i] >= 0)
                                 gw_launch_app(gw_desktop_icon_app[i]);
                             else
                                 gw_launch_game(gw_desktop_icon_game[i]);
@@ -4719,6 +4803,10 @@ void gw_demo(void)
         int sec = gw_bcd(gw_cmos_read(0x00));
         int sec_changed = (sec != last_sec);
         if (sec_changed) last_sec = sec;
+        if (sec_changed && gw_chromium_pid > 0) {
+            shell_reap_background();
+            if (!task_find(gw_chromium_pid)) gw_chromium_pid = 0;
+        }
 
         /* 新的一帧：损伤从零记起。本帧所有重绘入口各自 gw_dmg_add，
          * 收尾擦旧光标时按它排除"已被重画成新内容"的像素。 */

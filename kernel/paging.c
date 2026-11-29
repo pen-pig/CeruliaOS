@@ -25,13 +25,23 @@
  */
 #include "paging.h"
 #include "irqflags.h"
+#include "uservm.h"
+#include "syscall.h"
+#include "pmm.h"
+#include "mem.h"
 
 #define PD  ((volatile uint32_t *)PAGING_PD_ADDR)
+#define PDE_USER_IMAGE 0x200u /* PDE only: process-owned ELF/stack page table */
+_Static_assert(USER_IMAGE_WIDE_BASE >= PMM_POOL_END && USER_IMAGE_WIDE_END <= USERVM_BASE,
+               "wide ELF window must not overlap the PMM direct map or anonymous mappings");
+_Static_assert(!(USER_IMAGE_WIDE_BASE & 0x3fffffu) && !(USER_IMAGE_WIDE_END & 0x3fffffu),
+               "wide ELF window must cover whole PDEs");
 
 static uint32_t g_pt_used;          /* 已分配的页表数 */
 static uint32_t g_mapped;           /* 已映射页数（统计用） */
 static int      g_ready;            /* paging_init 是否已成功执行 */
 static int      g_lfb_ready;
+static uint32_t g_user_dirs;
 
 /* ---------- 硬件原语 ---------- */
 
@@ -82,6 +92,7 @@ static volatile uint32_t *pd_active(void) {
 static volatile uint32_t *pt_for(uint32_t virt, int create) {
     uint32_t pdi = virt >> 22;
     volatile uint32_t *pd = pd_active();
+    if (pd[pdi] & PTE_PS) return NULL;
     if (pd[pdi] & PTE_P)
         /* identity mapping：PDE 里的物理地址可直接当虚拟地址用。
          * 注意必须用 **活动** 页目录的 PDE 取页表——拿固定内核页目录的
@@ -107,40 +118,115 @@ static volatile uint32_t *pt_for(uint32_t virt, int create) {
 
 /* ---------- 对外 API ---------- */
 
-int paging_map(uint32_t virt, uint32_t phys, uint32_t flags) {
+static int paging_map_locked(uint32_t virt, uint32_t phys, uint32_t flags) {
+    /* Firmware can put the framebuffer or a PCI BAR in this interval.
+     * Publish supervisor-only device holes before any user directories
+     * exist; user VM skips the whole occupied PDE. */
+    if (virt >= USERVM_BASE && virt < USERVM_END &&
+        (pd_active() != PD || g_user_dirs || (flags & PTE_US))) return -1;
     if (virt & 0xFFFu || phys & 0xFFFu) return -1;      /* 必须页对齐 */
+    uint32_t pdi = virt >> 22;
+    if (pd_active()[pdi] & PDE_USER_IMAGE) return -1;
+    /* Some firmware maps devices below 1 GiB. Share those boot-time PDEs
+     * and never claim them for ELF. Do not create a new shared PDE in the
+     * image window while published or under-construction user PDs exist:
+     * a driver and a process could otherwise disagree on that address. */
+    if (g_user_dirs && virt >= USER_IMAGE_WIDE_BASE && virt < USER_IMAGE_WIDE_END &&
+        !(PD[pdi] & PTE_P)) return -1;
     volatile uint32_t *pt = pt_for(virt, 1);
     if (!pt) return -1;
 
     uint32_t pti = (virt >> 12) & 0x3FFu;
+    if (pt[pti] & PTE_RAM_ALIAS) return -1;  /* drivers must not replace live PMM RAM */
     if (!(pt[pti] & PTE_P)) g_mapped++;
     pt[pti] = (phys & 0xFFFFF000u) | (flags & 0xFFFu) | PTE_P;
 
     /* 用户标志必须同步到 PDE：两级 walk 中 PDE.US=0 时 ring3 访问
      * 直接 #PF（err=P|U 保护违例），即便 PTE.US=1 也不会走到 PTE。
      * PDE 放行只是必要条件，每页真实权限仍由各 PTE 决定。 */
-    if (flags & PTE_US) pd_active()[virt >> 22] |= PTE_US | PTE_RW;
+    if (flags & PTE_US) pd_active()[pdi] |= PTE_US | PTE_RW;
 
     invlpg(virt);
     return 0;
 }
 
+int paging_map(uint32_t virt, uint32_t phys, uint32_t flags) {
+    uint32_t irq = irq_save_disable();
+    int rc = paging_map_locked(virt, phys, flags);
+    irq_restore(irq);
+    return rc;
+}
+
 void paging_unmap(uint32_t virt) {
+    if ((virt >= USERVM_BASE && virt < USERVM_END) ||
+        (pd_active()[virt >> 22] & PDE_USER_IMAGE)) return;
     volatile uint32_t *pt = pt_for(virt, 0);
     if (!pt) return;
     uint32_t pti = (virt >> 12) & 0x3FFu;
+    if (pt[pti] & PTE_RAM_ALIAS) return;
     if (pt[pti] & PTE_P) g_mapped--;
     pt[pti] = 0;
     invlpg(virt);
 }
 
 int paging_query(uint32_t virt, uint32_t *out_phys, uint32_t *out_flags) {
-    volatile uint32_t *pt = pt_for(virt, 0);
-    if (!pt) return -1;
+    return paging_query_pd((uint32_t)pd_active(), virt, out_phys, out_flags);
+}
+
+int paging_query_pd(uint32_t pd_phys, uint32_t virt, uint32_t *out_phys, uint32_t *out_flags) {
+    if (!pd_phys) return -1;
+    uint32_t pde = ((const volatile uint32_t *)pd_phys)[virt >> 22];
+    if (!(pde & PTE_P) || (pde & PTE_PS)) return -1;
+    const volatile uint32_t *pt = (const volatile uint32_t *)(pde & 0xFFFFF000u);
     uint32_t pte = pt[(virt >> 12) & 0x3FFu];
     if (!(pte & PTE_P)) return -1;
     if (out_phys)  *out_phys  = pte & 0xFFFFF000u;
-    if (out_flags) *out_flags = pte & 0xFFFu;
+    if (out_flags) *out_flags = (pte & 0xFFFu) & (pde | ~(PTE_US | PTE_RW));
+    return 0;
+}
+
+uint32_t paging_user_create(void) {
+    uint32_t phys = pmm_alloc_page();
+    if (!phys) return 0;
+    uint32_t *dst = (uint32_t *)phys;
+    uint32_t irq = irq_save_disable();
+    for (uint32_t i = 0; i < 1024u; ++i)
+        dst[i] = i == (USER_IMAGE_BASE >> 22) ? 0 : PD[i] & ~PTE_US;
+    ++g_user_dirs;
+    irq_restore(irq);
+    return phys;
+}
+
+void paging_user_destroy(uint32_t pd_phys) {
+    if (!pd_phys) return;
+    uint32_t *pd = (uint32_t *)pd_phys;
+    for (uint32_t i = 0; i < 1024u; ++i)
+        if (pd[i] & PDE_USER_IMAGE)
+            pmm_free_page(pd[i] & 0xFFFFF000u);
+    pmm_free_page(pd_phys);
+    uint32_t irq = irq_save_disable();
+    --g_user_dirs;
+    irq_restore(irq);
+}
+
+int paging_user_map(uint32_t pd_phys, uint32_t virt, uint32_t phys, uint32_t flags) {
+    if (!pd_phys || pd_phys == PAGING_PD_ADDR || !phys || ((virt | phys) & (PAGE_SIZE - 1u)))
+        return -1;
+    if (!((virt >= USER_IMAGE_BASE && virt < USER_IMAGE_END) ||
+          (virt >= USER_IMAGE_WIDE_BASE && virt < USER_IMAGE_WIDE_END))) return -1;
+    uint32_t *pd = (uint32_t *)pd_phys;
+    uint32_t *pde = &pd[virt >> 22];
+    if (!(*pde & PTE_P)) {
+        uint32_t table = pmm_alloc_page();
+        if (!table) return -1;
+        memset((void *)table, 0, PAGE_SIZE);
+        *pde = table | PDE_USER_IMAGE | PTE_P | PTE_US | PTE_RW;
+    }
+    if (!(*pde & PDE_USER_IMAGE)) return -1;
+    uint32_t *pt = (uint32_t *)(*pde & 0xFFFFF000u);
+    uint32_t *pte = &pt[(virt >> 12) & 0x3FFu];
+    if (*pte & PTE_P) return -1;
+    *pte = phys | PTE_P | PTE_US | (flags & PTE_RW);
     return 0;
 }
 
@@ -241,11 +327,28 @@ static uint64_t mmio_high_pd[512] __attribute__((aligned(4096)));
 static unsigned mmio64_windows;
 extern uint32_t pae_mmio_access(uint32_t pdpt, uint32_t va, uint32_t value, uint32_t write);
 
+static uint32_t mmio_cpuid(uint32_t leaf, uint32_t *features) {
+    uint32_t b, c = 0, d;
+    asm volatile("cpuid" : "+a"(leaf), "=b"(b), "+c"(c), "=d"(d));
+    if (features) *features = d;
+    return leaf;
+}
+
+static unsigned mmio_phys_bits(void) {
+    uint32_t features;
+    if (mmio_cpuid(0, 0) < 1u) return 0;
+    mmio_cpuid(1, &features);
+    if (!(features & (1u << 6))) return 0;    /* no PAE */
+    if (mmio_cpuid(0x80000000u, 0) < 0x80000008u) return 36;
+    unsigned bits = mmio_cpuid(0x80000008u, 0) & 0xffu;
+    return (bits > 32u && bits <= 52u) ? bits : 0;
+}
+
 int paging_mmio64_init(uint64_t phys_2m) {
-    uint32_t eax = 1, ebx, ecx, edx;
-    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
-    if (!g_ready || !(edx & (1u << 6)) || (phys_2m & 0x1fffffu) ||
-        phys_2m < 0x100000000ull || phys_2m >= (1ull << 52)) return -1;
+    if (!g_ready || (phys_2m & (PAGING_MMIO64_SPAN - 1u)) ||
+        phys_2m < 0x100000000ull) return -1;
+    unsigned bits = mmio_phys_bits();
+    if (!bits || (phys_2m >> bits)) return -1; /* Avoid reserved address bits in the PDE. */
     uint32_t flags=irq_save_disable();
     uint64_t entry=phys_2m|0x9bu;  /* 2 MiB, supervisor RW, uncached */
     unsigned slot=0;
@@ -263,7 +366,7 @@ int paging_mmio64_init(uint64_t phys_2m) {
         mmio64_windows++;
     }
     irq_restore(flags);
-    return (int)(slot*0x200000u);
+    return (int)(slot * PAGING_MMIO64_SPAN);
 }
 
 uint32_t paging_mmio64_read(uint32_t offset) {
@@ -317,9 +420,8 @@ int paging_selftest(paging_puts_fn out) {
         if (!ok) fail++;
     }
 
-    /* 3) 动态映射 + 读写回环：虚拟 0x04000000 -> 物理 0x00300000
-     *    （3MB 处空闲：页结构占 2MB-0x210000，GUI 背缓冲在 16MB） */
-    const uint32_t SCRATCH_VA = 0x04000000u;
+    /* 3) Test-only VA outside the PMM direct map. */
+    const uint32_t SCRATCH_VA = 0x3fc00000u;
     const uint32_t SCRATCH_PA = 0x00300000u;
     int rc = paging_map(SCRATCH_VA, SCRATCH_PA, PAGING_KRN_FLAGS);
     uint32_t phys = 0;

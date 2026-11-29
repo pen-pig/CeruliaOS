@@ -95,21 +95,23 @@ def write_disk_image(path, img):
 
 # ==================== exFAT ====================
 
-def make_exfat_vbr():
-    vbr = bytearray(512)
+def make_exfat_vbr(fat_length=EXFAT_FAT_LENGTH, heap_offset=EXFAT_CLUSTER_HEAP_OFFSET,
+                   cluster_count=EXFAT_CLUSTER_COUNT, *, bps=512,
+                   volume_length=EXFAT_VOLUME_LENGTH):
+    vbr = bytearray(bps)
     vbr[0] = 0xEB; vbr[1] = 0x76; vbr[2] = 0x90
     vbr[3:11] = b'EXFAT   '
     struct.pack_into('<Q', vbr, 0x40, PART_START)
-    struct.pack_into('<Q', vbr, 0x48, EXFAT_VOLUME_LENGTH)
+    struct.pack_into('<Q', vbr, 0x48, volume_length)
     struct.pack_into('<I', vbr, 0x50, EXFAT_FAT_OFFSET)
-    struct.pack_into('<I', vbr, 0x54, EXFAT_FAT_LENGTH)
-    struct.pack_into('<I', vbr, 0x58, EXFAT_CLUSTER_HEAP_OFFSET)
-    struct.pack_into('<I', vbr, 0x5C, EXFAT_CLUSTER_COUNT)
+    struct.pack_into('<I', vbr, 0x54, fat_length)
+    struct.pack_into('<I', vbr, 0x58, heap_offset)
+    struct.pack_into('<I', vbr, 0x5C, cluster_count)
     struct.pack_into('<I', vbr, 0x60, EXFAT_ROOT_DIR_CLUSTER)
     struct.pack_into('<I', vbr, 0x64, 0x12345678)
     struct.pack_into('<H', vbr, 0x68, 0x0001)   # FileSystemRevision 1.00
     struct.pack_into('<H', vbr, 0x6A, 0x0000)   # VolumeFlags
-    vbr[0x6C] = 9       # BytesPerSectorShift (512 = 1<<9, spec offset)
+    vbr[0x6C] = bps.bit_length() - 1
     vbr[0x6D] = 0       # SectorsPerClusterShift (1 sector/cluster)
     vbr[0x6E] = 1       # NumberOfFats
     vbr[0x6F] = 0x80    # DriveSelect
@@ -171,7 +173,8 @@ def exfat_name_hash(name):
     return h
 
 
-def make_exfat_entry_set(name, first_cluster, size, is_dir=False):
+def make_exfat_entry_set(name, first_cluster, size, is_dir=False, *,
+                         contiguous=False, valid_length=None):
     """构造 spec 对齐的 exFAT entry set（0x85 + 0xC0 + N*0xC1）。
     字段偏移与 kernel/exfat.c exfat_parse_entry_set / exfat_write_entry_set 一致:
       0x85: +1 SecondaryCount, +2 SetChecksum, +4 FileAttributes
@@ -190,10 +193,13 @@ def make_exfat_entry_set(name, first_cluster, size, is_dir=False):
 
     c0 = 32
     s[c0] = 0xC0
-    s[c0 + 1] = 0x00                           # FAT 链有效（FAT 已写 EOC）
+    s[c0 + 1] = 0x03 if contiguous else 0x00   # AllocationPossible | NoFatChain
     s[c0 + 3] = name_len                       # NameLength
     struct.pack_into('<H', s, c0 + 4, exfat_name_hash(name))
-    struct.pack_into('<Q', s, c0 + 8, size)    # ValidDataLength
+    valid_length = size if valid_length is None else valid_length
+    if not 0 <= valid_length <= size:
+        raise ValueError("ValidDataLength exceeds file size")
+    struct.pack_into('<Q', s, c0 + 8, valid_length)
     struct.pack_into('<I', s, c0 + 0x14, first_cluster)
     struct.pack_into('<Q', s, c0 + 0x18, size)  # DataLength
 
@@ -229,55 +235,87 @@ def exfat_files():
     ]
 
 
-def gen_exfat(path):
+def gen_exfat(path, *, contiguous=(), valid_lengths=None, bps=512):
+    if bps not in (512, 4096):
+        raise ValueError("test exFAT sector size must be 512 or 4096")
+    files = exfat_files()
+    valid_lengths = valid_lengths or {}
+    volume_length = EXFAT_DISK_SIZE // bps - PART_START
+
+    def sectors(n):
+        return (n + bps - 1) // bps
+
+    entries = 128 + sum(len(make_exfat_entry_set(name, 0, len(data))) for name, data in files)
+    root_clusters = max(2, sectors(entries + 32))  # include the end-of-directory entry
+    file_clusters = sum(max(1, sectors(len(data))) for _name, data in files)
+    fat_length = EXFAT_FAT_LENGTH
+    cluster_count = EXFAT_CLUSTER_COUNT
+    if root_clusters + 2 + file_clusters > cluster_count:
+        # Preserve the small default image byte-for-byte. Larger fixture
+        # lists use the partition's full physical capacity, not a 512-byte FAT.
+        fat_length = sectors((volume_length - EXFAT_FAT_OFFSET + 2) * 4)
+        cluster_count = volume_length - EXFAT_FAT_OFFSET - fat_length
+    heap_offset = EXFAT_FAT_OFFSET + fat_length
+    bitmap_bytes = (cluster_count + 7) // 8
+    bitmap_clusters = sectors(bitmap_bytes)
+    bitmap_cluster = EXFAT_ROOT_DIR_CLUSTER + root_clusters
+    upcase_cluster = bitmap_cluster + bitmap_clusters
+    if upcase_cluster + file_clusters > cluster_count + 1:
+        raise SystemExit("input files do not fit the exFAT partition")
+
     img = bytearray(EXFAT_DISK_SIZE)
-    vbr = make_exfat_vbr()
-    img[0:512] = make_mbr(0x07, EXFAT_PART_SECTORS)
-    img[512:1024] = vbr
+    vbr = make_exfat_vbr(fat_length, heap_offset, cluster_count, bps=bps,
+                         volume_length=volume_length)
+    img[0:512] = make_mbr(0x07, volume_length)
+    img[bps:2 * bps] = vbr
 
     # boot region = 卷相对扇区 0..10（绝对 1..11），绝不能把 MBR 算进去
-    boot_region = bytes(img[512:512 + 11 * 512])
-    chk_sector = exfat_boot_checksum_sector(boot_region)
-    img[12 * 512:13 * 512] = chk_sector   # 卷相对 11（绝对 12）
-    img[13 * 512:14 * 512] = vbr          # 卷相对 12：VBR 备份
-    img[24 * 512:25 * 512] = chk_sector   # 卷相对 23：checksum 备份
+    if bps == 4096:
+        for sector in range(2, 10):
+            struct.pack_into('<I', img, (sector + 1) * bps - 4, 0xaa550000)
+        region = bytearray(img[bps:12 * bps])
+        region[106] = region[107] = region[112] = 0
+        # Exclude the three mutable bytes entirely and fill all checksum words.
+        chk = exfat_checksum(region[:106] + region[108:112] + region[113:])
+        chk_sector = struct.pack('<I', chk) * (bps // 4)
+        img[13 * bps:24 * bps] = img[bps:12 * bps]
+    else:
+        chk_sector = exfat_boot_checksum_sector(bytes(img[bps:12 * bps]))
+        img[13 * bps:14 * bps] = vbr
+    img[12 * bps:13 * bps] = chk_sector
+    img[24 * bps:25 * bps] = chk_sector
 
-    files = exfat_files()
-
-    # 簇 2-3=根目录（两簇） 4=位图 5=大写表，数据簇从 6 起顺序分配（1 扇区/簇）
-    #
-    # 根目录为什么是两簇：每个文件的 entry set = 1 文件项 + 1 流扩展项 +
-    # ceil(len/15) 个名字项，每项 32 字节。"LONG FILE NAME TEST.TXT"（23 字符）
-    # 要 4 项 = 128 字节，加上元数据的 96 字节，四个文件就把 512 字节的第一簇
-    # 顶满了——步骤 6c 要再放 SPIN.ELF / FDLEAK.ELF 就必须扩簇。
-    # 内核 exfat_read_dir_chain 沿 FAT 链遍历目录，多簇根目录天然支持。
+    # 根目录、分配位图、大写表、文件顺序分配簇（1 扇区/簇）。
     layout = []                       # (name, first_cluster, data)
-    c = 6
+    c = upcase_cluster + 1
     for name, data in files:
         layout.append((name, c, data))
-        c += max(1, (len(data) + 511) // 512)
+        c += max(1, sectors(len(data)))
     used_max = c - 1                  # 最高已用簇号
 
-    # FAT：根目录簇 2->3->EOC；位图簇 4、大写表簇 5 各自 EOC；
-    #      每个文件内部串成链，末簇写 EOC
-    fat = bytearray(512)
+    fat = bytearray(fat_length * bps)
     struct.pack_into('<I', fat, 0, 0xFFFFFFF8)     # 簇 0: 介质描述符
     struct.pack_into('<I', fat, 4, 0xFFFFFFFF)     # 簇 1: 保留
-    struct.pack_into('<I', fat, 2 * 4, 3)          # 根目录第二簇
-    struct.pack_into('<I', fat, 3 * 4, 0xFFFFFFFF) # 根目录链尾
-    struct.pack_into('<I', fat, 4 * 4, 0xFFFFFFFF) # 位图
-    struct.pack_into('<I', fat, 5 * 4, 0xFFFFFFFF) # 大写表
-    for _name, fc, data in layout:
-        nclus = max(1, (len(data) + 511) // 512)
+    def chain(fc, nclus):
         for k in range(nclus):
             nxt = 0xFFFFFFFF if k == nclus - 1 else fc + k + 1
             struct.pack_into('<I', fat, (fc + k) * 4, nxt)
-    img[26 * 512:27 * 512] = bytes(fat)
 
-    # 数据：簇 N 位于扇区 (ClusterHeapOffset-1)+N（簇堆起点 26 扇区，簇 2 在 27）
-    for _name, fc, data in layout:
-        off = (EXFAT_CLUSTER_HEAP_OFFSET - 1 + fc) * 512
+    chain(EXFAT_ROOT_DIR_CLUSTER, root_clusters)
+    chain(bitmap_cluster, bitmap_clusters)
+    chain(upcase_cluster, 1)
+    for name, fc, data in layout:
+        if name not in contiguous:
+            chain(fc, max(1, sectors(len(data))))
+    start_fat = (PART_START + EXFAT_FAT_OFFSET) * bps
+    img[start_fat:start_fat + len(fat)] = fat
+
+    def write_clusters(cluster, data):
+        off = (PART_START + heap_offset + cluster - 2) * bps
         img[off:off + len(data)] = data
+
+    for _name, fc, data in layout:
+        write_clusters(fc, data)
 
     # 根目录（簇 2-3）。三个特殊次级条目的**布局必须严格按规范**，否则 Windows
     # 读到就直接判卷损坏、弹"需要格式化"（历史事故：0x83 的 SecondaryCount
@@ -287,17 +325,17 @@ def gen_exfat(path):
     #   slot1  0xC0 Stream Extension  NoFatChain（无卷标 → 0 簇 0 长度）
     #   slot2  0x81 Allocation Bitmap  GenSecFlags = 0x01（AllocationPossible）
     #   slot3  0x82 Up-case Table      GenSecFlags = 0x00（不可分配）
-    root = bytearray(1024)
+    root = bytearray(root_clusters * bps)
     root[0] = 0x83; root[1] = 0x01          # Volume Label，1 个次级项
     root[4] = 0x00; root[5] = 0x00          # CharacterCount = 0（无卷标）
     root[32] = 0xC0; root[33] = 0x02        # NoFatChain=1
     struct.pack_into('<I', root, 32 + 0x14, 0)    # FirstCluster = 0
     struct.pack_into('<Q', root, 32 + 0x18, 0)    # DataLength = 0
     root[64] = 0x81; root[65] = 0x01        # AllocationPossible = 1
-    struct.pack_into('<I', root, 64 + 0x14, 4)    # 0x81 FirstCluster@+0x14（簇 4 位图）
-    struct.pack_into('<Q', root, 64 + 0x18, 13)   # 0x81 DataLength@+0x18
+    struct.pack_into('<I', root, 64 + 0x14, bitmap_cluster)
+    struct.pack_into('<Q', root, 64 + 0x18, bitmap_bytes)
     root[96] = 0x82; root[97] = 0x00        # Up-case：AllocationPossible = 0
-    struct.pack_into('<I', root, 96 + 0x14, 5)    # 0x82 FirstCluster@+0x14（簇 5 大写表）
+    struct.pack_into('<I', root, 96 + 0x14, upcase_cluster)
     struct.pack_into('<Q', root, 96 + 0x18, 124)  # 0x82 DataLength@+0x18
     # 卷标 entry set 的 SetChecksum（覆盖 0x83 + 0xC0 共 64 字节，跳过首条目 2-3）
     vchk = 0
@@ -308,23 +346,24 @@ def gen_exfat(path):
     struct.pack_into('<H', root, 2, vchk)
     off = 128
     for name, fc, data in layout:
-        es = make_exfat_entry_set(name, fc, len(data))
+        es = make_exfat_entry_set(name, fc, len(data), contiguous=name in contiguous,
+                                  valid_length=valid_lengths.get(name))
         if off + len(es) > len(root):
             raise SystemExit("root directory overflow: cannot fit '%s'" % name)
         root[off:off + len(es)] = es
         off += len(es)
-    img[27 * 512:29 * 512] = bytes(root)
+    write_clusters(EXFAT_ROOT_DIR_CLUSTER, root)
 
-    # 位图（簇 4）: 簇 2..used_max 已用（bit0 对应簇 2）
-    bm = bytearray(512)
+    # 位图: 簇 2..used_max 已用（bit0 对应簇 2）
+    bm = bytearray(bitmap_clusters * bps)
     for cl in range(2, used_max + 1):
         b = cl - 2
         bm[b // 8] |= (1 << (b % 8))
-    img[29 * 512:30 * 512] = bytes(bm)
-    img[30 * 512:31 * 512] = make_exfat_upcase()
+    write_clusters(bitmap_cluster, bm)
+    write_clusters(upcase_cluster, make_exfat_upcase())
 
     write_disk_image(path, img)
-    names = ", ".join("%s(%dB,%d簇)" % (n, len(d), max(1, (len(d) + 511) // 512))
+    names = ", ".join("%s(%dB,%d簇)" % (n, len(d), max(1, sectors(len(d))))
                       for n, _fc, d in layout)
     print("OK %s: %d bytes exFAT + 512B VHD footer (spec-aligned entry sets, "
           "files: %s)" % (path, len(img), names))
@@ -332,7 +371,7 @@ def gen_exfat(path):
 
 # ==================== FAT12/16/32 ====================
 
-def build_fat_params(total_sectors, spc, want_type):
+def build_fat_params(total_sectors, spc, want_type, bps=512):
     """迭代求 FAT 尺寸（FAT 区大小影响数据区起点，进而影响簇数）"""
     nfats = 2
     if want_type == 32:
@@ -341,7 +380,7 @@ def build_fat_params(total_sectors, spc, want_type):
         reserved, root_entries = 1, 512
     fat_size = 1
     for _ in range(10):
-        root_sectors = (root_entries * 32 + 511) // 512
+        root_sectors = (root_entries * 32 + bps - 1) // bps
         first_data = reserved + nfats * fat_size + root_sectors
         clusters = (total_sectors - first_data) // spc
         t = 12 if clusters < 4085 else (16 if clusters < 65525 else 32)
@@ -352,19 +391,19 @@ def build_fat_params(total_sectors, spc, want_type):
             need = ((clusters + 2) * 3 + 1) // 2       # 12 bit/项
         else:
             need = (clusters + 2) * (2 if t == 16 else 4)
-        need = (need + 511) // 512
+        need = (need + bps - 1) // bps
         if need <= fat_size:
             break
         fat_size = need
     # 用最终 fat_size 统一重算（FAT 允许比最小值大，避免参数互锁振荡）
-    root_sectors = (root_entries * 32 + 511) // 512
+    root_sectors = (root_entries * 32 + bps - 1) // bps
     first_data = reserved + nfats * fat_size + root_sectors
     clusters = (total_sectors - first_data) // spc
     return {
         'total': total_sectors, 'spc': spc, 'reserved': reserved, 'nfats': nfats,
         'root_entries': root_entries, 'fat_size': fat_size, 'root_sectors': root_sectors,
         'first_data': first_data,
-        'clusters': clusters, 'fat_type': want_type,
+        'clusters': clusters, 'fat_type': want_type, 'bps': bps,
     }
 
 
@@ -372,7 +411,7 @@ def make_fat_bs(p):
     bs = bytearray(512)
     bs[0:3] = b'\xEB\x3C\x90'
     bs[3:11] = b'MSDOS5.0'
-    struct.pack_into('<H', bs, 11, 512)                    # BytesPerSector
+    struct.pack_into('<H', bs, 11, p['bps'])                # BytesPerSector
     bs[13] = p['spc']                                      # SectorsPerCluster
     struct.pack_into('<H', bs, 14, p['reserved'])          # ReservedSectors
     bs[16] = p['nfats']                                    # NumFATs
@@ -410,7 +449,7 @@ def make_fat_bs(p):
 
 def make_fat_table(p, used_clusters):
     t = p['fat_type']
-    fat = bytearray(p['fat_size'] * 512)
+    fat = bytearray(p['fat_size'] * p['bps'])
     eoc = {12: 0xFFF, 16: 0xFFFF, 32: 0x0FFFFFFF}[t]
 
     def set_entry(i, val):
@@ -483,7 +522,7 @@ def verify_fat_bs(bs, want_type):
     assert bs[0] in (0xEB, 0xE9), "missing jmp"
     assert bs[3:8] != b'EXFAT ' and bs[3:7] != b'NTFS', "OEM conflict"
     bps = bs[11] | (bs[12] << 8)
-    assert bps == 512, "bps"
+    assert bps in (512, 4096), "bps"
     spc = bs[13]
     assert spc and (spc & (spc - 1)) == 0, "spc not pow2"
     assert (bs[14] | (bs[15] << 8)) != 0, "reserved=0"
@@ -498,7 +537,7 @@ def verify_fat_bs(bs, want_type):
     fat32sz = bs[36] | (bs[37] << 8) | (bs[38] << 16) | (bs[39] << 24)
     fat_size = fat16sz if fat16sz else fat32sz
     assert fat_size != 0, "fat_size=0"
-    root_sectors = (root_entries * 32 + 511) // 512
+    root_sectors = (root_entries * 32 + bps - 1) // bps
     first_data = (bs[14] | (bs[15] << 8)) + bs[16] * fat_size + root_sectors
     assert first_data < total, "first_data >= total"
     clusters = (total - first_data) // spc
@@ -512,8 +551,12 @@ def verify_fat_bs(bs, want_type):
     return clusters
 
 
-def gen_fat(path, fat_type):
-    if fat_type == 32:
+def gen_fat(path, fat_type, *, bps=512):
+    if bps == 4096 and fat_type == 16:
+        disk_sectors, spc = 8192, 1
+    elif bps != 512:
+        raise ValueError("only the FAT16 fixture supports 4096B sectors")
+    elif fat_type == 32:
         disk_sectors = 131072
         spc = 1
     elif fat_type == 16:
@@ -522,11 +565,11 @@ def gen_fat(path, fat_type):
     else:
         disk_sectors = 32768
         spc = 16
-    p = build_fat_params(disk_sectors - 1, spc, fat_type)
-    img = bytearray(disk_sectors * 512)
+    p = build_fat_params(disk_sectors - 1, spc, fat_type, bps)
+    img = bytearray(disk_sectors * bps)
 
     def wsec(lba, data):
-        img[lba * 512:lba * 512 + len(data)] = data
+        img[lba * bps:lba * bps + len(data)] = data
 
     wsec(0, make_mbr(FAT_PART_TYPE[fat_type], p['total']))
 
@@ -572,7 +615,7 @@ def gen_fat(path, fat_type):
     write_disk_image(path, img)
     print("OK %s: %d bytes FAT%d + 512B VHD footer (%d clusters, %d B/cluster, "
           "FAT x%d sectors, files: README.TXT + '%s')"
-          % (path, len(img), fat_type, p['clusters'], p['spc'] * 512,
+          % (path, len(img), fat_type, p['clusters'], p['spc'] * bps,
              p['fat_size'], LFN_NAME))
 
 

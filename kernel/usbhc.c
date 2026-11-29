@@ -203,6 +203,8 @@ int usbhc_configure_hid(const usbhc_t *h, uint8_t addr, uint8_t ep, uint16_t mps
 int usbhc_bulk_xfer(const usbhc_t *h, uint8_t addr, uint8_t ep,
                     uint8_t *buf, int blen, int mps, int *actlen) {
     if (!usbhc_supports_bulk(h)) return -1;
+    if (h->hc == USBHC_XHCI)
+        return xhci_bulk_xfer(h->ctl,h->port,ep,buf,blen,mps,actlen);
     if (h->hc == USBHC_EHCI)
         return ehci_bulk_xfer((int)h->ctl, addr, ep, buf, blen, mps, actlen);
     return uhci_bulk_xfer(h->io, addr, ep, buf, blen, mps,
@@ -211,6 +213,10 @@ int usbhc_bulk_xfer(const usbhc_t *h, uint8_t addr, uint8_t ep,
 
 void usbhc_bulk_tog_reset(const usbhc_t *h, uint8_t addr) {
     if (!usbhc_supports_bulk(h)) return;
+    if (h->hc == USBHC_XHCI) {
+        xhci_bulk_tog_reset(h->ctl,h->port);
+        return;
+    }
     if (h->hc == USBHC_EHCI) {
         ehci_bulk_tog_reset((int)h->ctl, addr);
         return;
@@ -224,5 +230,6 @@ int usbhc_supports_interrupt(const usbhc_t *h) {
 }
 
 int usbhc_supports_bulk(const usbhc_t *h) {
-    return h && (h->hc == USBHC_UHCI || (h->hc == USBHC_EHCI && !h->hub_port));
+    return h && (h->hc == USBHC_UHCI || (h->hc == USBHC_EHCI && !h->hub_port) ||
+                 (h->hc == USBHC_XHCI && h->port < XHCI_MAX_ROOT));
 }

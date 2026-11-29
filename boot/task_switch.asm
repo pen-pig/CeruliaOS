@@ -64,7 +64,6 @@ switch_to:
 global task_irq_trampoline
 task_irq_trampoline:
     popa
-    sti
     ; iret does NOT reload DS/ES/FS/GS: a user process would
     ; start ring3 with whatever the scheduler had loaded (kernel
     ; selectors, surviving only via stale descriptor caches).
@@ -90,4 +89,15 @@ task_irq_trampoline:
     mov fs, ax
     mov gs, ax
     pop eax                 ; 还原 eax（fork 子进程=0），iret 帧回到 esp
+    iret
+
+; Fork inherits the user's actual data selectors, not just their GPRs.
+; IF is restored by IRET; no IRQ before the complete frame is restored.
+global task_fork_trampoline
+task_fork_trampoline:
+    pop gs
+    pop fs
+    pop es
+    pop ds
+    popa
     iret

@@ -81,6 +81,7 @@ typedef struct usb_device {
     uint16_t msc_ep_in_mps;
     uint8_t  msc_ep_out;        /* bulk OUT 端点地址（bit7=0）；0 = 没找到 */
     uint16_t msc_ep_out_mps;
+    uint8_t  msc_in_burst, msc_out_burst, msc_ss_companions;
 } usb_dev_t;
 
 /* 入口：在 kernel_main 的 uhci_init() 之后调用一次。

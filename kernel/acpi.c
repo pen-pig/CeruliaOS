@@ -2,12 +2,11 @@
  * acpi.c - 最小 ACPI 电源管理（RSDP/FADT/DSDT-_S5，只读解析）
  *
  * 解析链：
- *   1) RSDP：EBDA（0x40E 段址）与 0xE0000-0xFFFFF 扫 "RSD PTR " 签名。
+ *   1) RSDP：UEFI 配置表的副本，或 BIOS 的 EBDA/ROM 窗口。
  *      v1 校验 20 字节和；v2 追加 36 字节扩展校验。fail closed。
  *   2) 描述符表：v2+ 走 XSDT（64 位条目），否则 RSDT（32 位条目）。
  *      逐项校验签名与校验和，找 "FACP"（FADT）。
- *   3) FADT：PM1a_CNT_BLK(+64)，rev>=2 且 X_PM1a_CNT(+268) 非零则优先；
- *      DSDT 指针 +40，rev>=2 时 X_DSDT(+140) 非零则优先。
+ *   3) FADT：校验字段长度；优先 X_PM1x_CNT，读取 S5 和独立的 RESET_REG。
  *   4) DSDT：扫 "_S5_" 签名，其后是 AML 包长度编码，再取
  *      SLP_TYPa、SLP_TYPb。全程越界检查。
  *
@@ -22,7 +21,14 @@
 #include "port.h"
 #include "types.h"
 #include "paging.h"
+#include "dmesg.h"
+#include "isr.h"
+#include "../boot/acpi_handoff.h"
 
+typedef struct {
+    uint32_t address;
+    uint8_t space;
+} byte_reg_t;
 typedef struct {
     int      ready;
     uint16_t pm1a_cnt;
@@ -31,7 +37,8 @@ typedef struct {
     uint8_t  slp_typb;
     uint16_t smi_cmd;
     uint8_t  acpi_enable;
-    int      smi_needed;
+    byte_reg_t reset, sleep;
+    uint8_t  reset_value;
     char     status[96];
 } acpi_state_t;
 
@@ -78,6 +85,7 @@ static uint64_t rd64(uint32_t v) { return ((uint64_t)rd32(v + 4) << 32) | rd32(v
  * 256KB 覆盖绝大多数固件；4 槽共 1MB，仍在 identity 32MB 之上，无冲突。 */
 #define ACPI_WIN_PAGES   64u
 #define ACPI_SLOT_BYTES  (ACPI_WIN_PAGES * 4096u)
+#define ACPI_MMIO_VA     (ACPI_WIN_VADDR + ACPI_WIN_SLOTS * ACPI_SLOT_BYTES)
 
 static uint32_t g_slot_phys[ACPI_WIN_SLOTS];          /* 槽当前映射的物理页基址 */
 static uint32_t g_slot_pages[ACPI_WIN_SLOTS];         /* 槽当前映射的页数（只记基址会踩坑：见下） */
@@ -86,7 +94,7 @@ static int      g_win_ok;                             /* 分页可用才开窗 *
 /* 把 [pa, pa+len) 映射进槽 idx，返回窗口内虚拟地址；失败返回 0 */
 static uint32_t acpi_slot_map(uint32_t idx, uint32_t pa, uint32_t len) {
     if (!g_win_ok || idx >= ACPI_WIN_SLOTS || pa == 0) return 0;
-    if (len == 0 || len > ACPI_SLOT_BYTES) return 0;
+    if (len == 0 || len > ACPI_SLOT_BYTES || pa>0xffffffffu-(len-1u)) return 0;
     uint32_t base  = pa & 0xFFFFF000u;
     uint32_t off   = pa & 0x00000FFFu;
     uint32_t pages = (off + len + 4095u) / 4096u;
@@ -135,14 +143,16 @@ static void collect_tables(uint32_t rsdp) {
     g_tbl_n = 0;
     uint8_t revision = ver_u8(rsdp + 15);
     if (revision >= 2) {
-        uint32_t xsdt = acpi_map_table((uint32_t)ver_u64(rsdp + 24), "XSDT", 0);
+        uint64_t phys=ver_u64(rsdp+24);
+        uint32_t xsdt = phys<=0xffffffffu?acpi_map_table((uint32_t)phys,"XSDT",0):0;
         if (xsdt) {
             uint32_t len = rd32(xsdt + 4);
             if (len > ACPI_SLOT_BYTES) len = ACPI_SLOT_BYTES;
             for (uint32_t off = 36;
                  off + 8 <= len && g_tbl_n < ACPI_MAX_TABLE;
                  off += 8) {
-                g_tbl[g_tbl_n++] = (uint32_t)rd64(xsdt + off);
+                uint64_t entry=rd64(xsdt+off);
+                if(entry && entry<=0xffffffffu)g_tbl[g_tbl_n++]=(uint32_t)entry;
             }
             return;
         }
@@ -158,32 +168,37 @@ static void collect_tables(uint32_t rsdp) {
     }
 }
 
+static int valid_rsdp(uint32_t a,uint32_t available) {
+    if(available<20)return 0;
+    const char sig[]="RSD PTR ";
+    for(unsigned i=0;i<8;i++)if(ver_u8(a+i)!=sig[i])return 0;
+    uint8_t sum=0;
+    for(unsigned i=0;i<20;i++)sum+=ver_u8(a+i);
+    if(sum)return 0;
+    unsigned rev=ver_u8(a+15);
+    if(rev==0)return 1;
+    if(rev<2 || available<36)return 0;
+    uint32_t length=ver_u32(a+20);
+    if(length<36 || length>available || length>ACPI_HANDOFF_MAX)return 0;
+    for(unsigned i=20;i<length;i++)sum+=ver_u8(a+i);
+    return sum==0;
+}
+
 /* 在 [base, base+span) 里找 RSDP 签名，按步长 16 对齐扫描 */
 static uint32_t find_rsdp_span(uint32_t base, uint32_t span) {
-    for (uint32_t a = base; a + 36 <= base + span && a >= base; a += 16) {
-        /* 签名 8 字节 "RSD PTR "：R,S,D,空格,P,T,R,空格（下标 0-7）。
-         * 下标 8 起是校验和/OEMID。曾把 +8 也当空格校验（RSDP 永远扫
-         * 不到），又曾把 +3 当 'T'（同样扫不到）——两次都被自检揪出。 */
-        if (ver_u8(a) != 'R' || ver_u8(a + 1) != 'S') continue;
-        if (ver_u8(a + 2) != 'D' || ver_u8(a + 3) != ' ') continue;
-        if (ver_u8(a + 4) != 'P' || ver_u8(a + 5) != 'T') continue;
-        if (ver_u8(a + 6) != 'R' || ver_u8(a + 7) != ' ') continue;
-        /* v1 校验和：前 20 字节 */
-        uint8_t sum = 0;
-        for (int i = 0; i < 20; i++) sum += ver_u8(a + i);
-        if (sum != 0) continue;
-        /* v2+：36 字节扩展校验和（revision 在 +15） */
-        if (ver_u8(a + 15) >= 2) {
-            sum = 0;
-            for (int i = 0; i < 36; i++) sum += ver_u8(a + i);
-            if (sum != 0) continue;
-        }
-        return a;
-    }
+    for(uint32_t off=0;off+20u<=span;off+=16)
+        if(valid_rsdp(base+off,span-off))return base+off;
     return 0;
 }
 
 static uint32_t find_rsdp(void) {
+    if(ver_u32(0x5010u)==0x55454649u && ver_u32(ACPI_HANDOFF_PHYS)==ACPI_HANDOFF_MAGIC){
+        uint32_t len=ver_u32(ACPI_HANDOFF_PHYS+4u),copy=ACPI_HANDOFF_PHYS+8u;
+        if(len<=ACPI_HANDOFF_MAX && valid_rsdp(copy,len)){
+            dmesg_write("ACPI: UEFI configuration table RSDP");
+            return copy;
+        }
+    }
     /* 1) EBDA：BDA 0x40E 是段址（字节地址 = 段<<4），区间按 1KB 假设 */
     uint16_t seg = ver_u16(0x40E);
     if (seg >= 0x8000 && seg < 0xA000) {
@@ -249,6 +264,32 @@ static void gas_read(uint32_t addr, gas_t *g) {
     g->bit_offset  = (uint8_t)ver_u8(addr + 2);
     g->access_size = (uint8_t)ver_u8(addr + 3);
     g->address     = ver_u64(addr + 4);
+}
+
+static byte_reg_t byte_register(uint32_t addr) {
+    gas_t g;
+    gas_read(addr,&g);
+    byte_reg_t out={0};
+    if(g.bit_width!=8 || g.bit_offset || g.access_size>1 || !g.address)return out;
+    if((g.space==GAS_SPACE_IO && g.address<=0xffffu) ||
+       (g.space==GAS_SPACE_MEMORY && g.address>=PAGING_IDENTITY_END && g.address<=0xffffffffu))
+        out=(byte_reg_t){(uint32_t)g.address,g.space};
+    return out;
+}
+
+static uint32_t pm_control_port(uint32_t fadt,uint32_t len,unsigned extended,unsigned legacy) {
+    if(len>=extended+12u){
+        gas_t g;
+        gas_read(fadt+extended,&g);
+        if(g.address){
+            if(g.space==GAS_SPACE_IO && g.bit_width==16 && !g.bit_offset &&
+               (!g.access_size || g.access_size==2) && g.address<=0xfffeu)
+                return (uint32_t)g.address;
+            return 0; /* Do not reinterpret unsupported extended GAS as legacy IO. */
+        }
+    }
+    uint32_t port=rd32(fadt+legacy);
+    return port<=0xfffeu?port:0;
 }
 
 /* AML 包长度（ACPI 6.x 20.2.4 PkgLength）：
@@ -356,7 +397,8 @@ static int find_s5(uint32_t dsdt, uint8_t *typa, uint8_t *typb) {
 void acpi_init(void) {
     A.ready = 0;
     A.pm1b_cnt = 0;
-    A.smi_needed = 0;
+    A.reset.address=A.sleep.address=0;
+    A.smi_cmd=0;
     for (int i = 0; i < (int)sizeof(A.status); i++) A.status[i] = 0;
 
     /* 开临时映射窗口：ACPI 表在 RAM 高处（常在 32MB 以上），越出 identity
@@ -366,7 +408,7 @@ void acpi_init(void) {
 
     uint32_t rsdp = find_rsdp();
     if (!rsdp) {
-        const char *s = "ACPI: RSDP not found - legacy QEMU power";
+        const char *s = "ACPI: RSDP not found";
         for (int i = 0; s[i] && i < (int)sizeof(A.status) - 1; i++) A.status[i] = s[i];
         return;
     }
@@ -374,7 +416,7 @@ void acpi_init(void) {
     collect_tables(rsdp);
     uint32_t fadt = find_table("FACP", 1);       /* FADT 常驻槽 1 */
     if (!fadt) {
-        const char *s = "ACPI: FADT not found - legacy QEMU power";
+        const char *s = "ACPI: FADT not found";
         for (int i = 0; s[i] && i < (int)sizeof(A.status) - 1; i++) A.status[i] = s[i];
         return;
     }
@@ -386,40 +428,37 @@ void acpi_init(void) {
      * 以前读 +9（那是 Checksum），状态行于是打出 "rev H1"（0xF1/10='H'），
      * 而且拿校验和去比 ">= 2" 决定要不要用 X_* GAS 字段，纯属撞运气。 */
     uint8_t fadt_rev = rd8(fadt + 8);
-    uint32_t pm1a = rd32(fadt + 64);
-    if (fadt_rev >= 2 && fadt + 268 + 12 <= fadt + fadt_len) {
-        /* X_PM1a_CNT_BLK(+268) 是 12 字节 GAS：地址在 +4 处，且必须是
-         * SystemIO、位宽足够，才比 legacy 的 32 位 PM1a_CNT_BLK 可信。 */
-        gas_t g;
-        gas_read(fadt + 268, &g);
-        if (g.space == GAS_SPACE_IO && g.bit_width >= 16u && g.bit_offset == 0 &&
-            g.address != 0 && g.address < 0x10000u) {
-            pm1a = (uint32_t)g.address;
-        }
+    if(fadt_len<116){
+        const char *s="ACPI: short FADT";
+        for(int i=0;s[i];i++)A.status[i]=s[i];
+        return;
     }
-    uint32_t pm1b = rd32(fadt + 68);
-
-    /* 真 BIOS 常见：ACPI 默认关闭，需 SMI 命令使能 PM 寄存器 */
-    A.smi_cmd = (uint16_t)rd32(fadt + 48);
-    A.acpi_enable = rd8(fadt + 52);
-    if (A.smi_cmd != 0 && A.smi_cmd != 0xFFFF && A.acpi_enable != 0xFF) {
-        A.smi_needed = 1;
+    uint32_t flags=rd32(fadt+112);
+    if((flags&(1u<<10)) && fadt_len>=129){
+        A.reset=byte_register(fadt+116);
+        A.reset_value=rd8(fadt+128);
+    }
+    const int reduced=!!(flags&(1u<<20));
+    uint32_t pm1a=0,pm1b=0;
+    if(reduced){
+        if(fadt_len>=256)A.sleep=byte_register(fadt+244);
+    } else {
+        pm1a=pm_control_port(fadt,fadt_len,172,64);
+        pm1b=pm_control_port(fadt,fadt_len,184,68);
+        uint32_t smi=rd32(fadt+48);
+        A.acpi_enable=rd8(fadt+52);
+        if(smi && smi<0xffffu && A.acpi_enable && A.acpi_enable!=0xffu)A.smi_cmd=(uint16_t)smi;
     }
 
-    /* DSDT：rev>=2 且 X_DSDT(+140) 有效则用 64 位地址。
-     * X_DSDT 同样是 12 字节 GAS，且必须是 SystemMemory。 */
+    /* X_DSDT is a plain 64-bit physical pointer, not a GAS. */
     uint32_t dsdt_pa = rd32(fadt + 40);
-    if (fadt_rev >= 2 && fadt + 140 + 12 <= fadt + fadt_len) {
-        gas_t g;
-        gas_read(fadt + 140, &g);
-        if (g.space == GAS_SPACE_MEMORY && g.address != 0 &&
-            (g.address >> 32) == 0) {
-            dsdt_pa = (uint32_t)g.address;
-        }
+    if (fadt_len>=148u) {
+        uint64_t ext=rd64(fadt+140);
+        if(ext && ext<=0xffffffffu)dsdt_pa=(uint32_t)ext;
     }
     uint32_t dsdt = acpi_map_table(dsdt_pa, "DSDT", 2);
     if (!dsdt) {
-        const char *s = "ACPI: DSDT invalid - legacy QEMU power";
+        const char *s = "ACPI: DSDT invalid";
         for (int i = 0; s[i] && i < (int)sizeof(A.status) - 1; i++) A.status[i] = s[i];
         return;
     }
@@ -433,13 +472,13 @@ void acpi_init(void) {
         if (sv) found = find_s5(sv, &typa, &typb);
     }
     if (!found) {
-        const char *s = "ACPI: _S5 not found - legacy QEMU power";
+        const char *s = "ACPI: _S5 not found";
         for (int i = 0; s[i] && i < (int)sizeof(A.status) - 1; i++) A.status[i] = s[i];
         return;
     }
 
-    if (pm1a == 0 || pm1a >= 0x10000) {
-        const char *s = "ACPI: PM1a_CNT invalid - legacy QEMU power";
+    if (reduced?!A.sleep.address:!pm1a) {
+        const char *s = "ACPI: no supported S5 control register";
         for (int i = 0; s[i] && i < (int)sizeof(A.status) - 1; i++) A.status[i] = s[i];
         return;
     }
@@ -457,10 +496,15 @@ void acpi_init(void) {
     for (; *p; p++) A.status[n++] = *p;
     A.status[n++] = (char)('0' + fadt_rev / 10);
     A.status[n++] = (char)('0' + fadt_rev % 10);
-    p = " PM1a=0x";
-    for (; *p; p++) A.status[n++] = *p;
-    for (int sh = 12; sh >= 0; sh -= 4)
-        A.status[n++] = h[(pm1a >> sh) & 0xF];
+    if(reduced){
+        p=" hardware-reduced";
+        for(;*p;p++)A.status[n++]=*p;
+    } else {
+        p = " PM1a=0x";
+        for (; *p; p++) A.status[n++] = *p;
+        for (int sh = 12; sh >= 0; sh -= 4)
+            A.status[n++] = h[(pm1a >> sh) & 0xF];
+    }
     p = " S5_TYP=0x";
     for (; *p; p++) A.status[n++] = *p;
     A.status[n++] = h[typa];
@@ -471,57 +515,61 @@ const char *acpi_status_line(void) {
     return A.status;
 }
 
-void acpi_shutdown(void) {
-    if (A.ready) {
-        /* 可选：SMI 使能 ACPI 模式（真 BIOS 需要；QEMU 的 SMI_CMD=0 跳过）。
-         * VMware 的 FADT：SMI_CMD=0xB2 / ACPI_ENABLE=0xF0 —— 这步之后
-         * PM1a_CNT.SCI_EN(bit0) 会变 1（芯片进入 ACPI 模式）。 */
-        if (A.smi_needed) outb(A.smi_cmd, A.acpi_enable);
-
-        /* 读-改-写：只清 SLP_TYPx(bit10-12) 和 SLP_EN(bit13)，保留其余位
-         * ——尤其是 SCI_EN(bit0)。老实现盲写 (typa<<10)|0x2000 会把
-         * SCI_EN 清 0：芯片被踢出 ACPI 模式后 SLP_EN 不再被理会，VMware
-         * 上表现"关机失效"（SMI 刚使能 ACPI 就被这一笔关掉）。ACPICA 与
-         * 各经典实现（osdev/Intel ICH 示例）均为读-改-写。 */
-        uint16_t val = inw(A.pm1a_cnt);
-        uint16_t old = val;
-        val &= (uint16_t)~((7u << 10) | (1u << 13));
-        val |= (uint16_t)((A.slp_typa << 10) | (1u << 13));  /* S5 | SLP_EN */
-        /* 关机路径诊断：真机/VMware 上"关机失效"唯一可观测的通道（GUI 下
-         * 终端输出被 g_gfx_hook 重定向进窗口缓冲，必须直写 COM1） */
-        {
-            extern void serial_write(const char *s);
-            static const char h[] = "0123456789ABCDEF";
-            char b[80];
-            int n = 0;
-            const char *p = "[PWROFF] smi=";
-            for (; *p; p++) b[n++] = *p;
-            b[n++] = A.smi_needed ? '1' : '0';
-            p = " pm1a=0x";
-            for (; *p; p++) b[n++] = *p;
-            for (int sh = 12; sh >= 0; sh -= 4)
-                b[n++] = h[(A.pm1a_cnt >> sh) & 0xF];
-            p = " old=0x";
-            for (; *p; p++) b[n++] = *p;
-            b[n++] = h[(old >> 12) & 0xF];
-            b[n++] = h[(old >> 8) & 0xF];
-            b[n++] = h[(old >> 4) & 0xF];
-            b[n++] = h[old & 0xF];
-            p = " new=0x";
-            for (; *p; p++) b[n++] = *p;
-            b[n++] = h[(val >> 12) & 0xF];
-            b[n++] = h[(val >> 8) & 0xF];
-            b[n++] = h[(val >> 4) & 0xF];
-            b[n++] = h[val & 0xF];
-            b[n++] = '\n'; b[n] = 0;
-            serial_write(b);
-        }
-        outw(A.pm1a_cnt, val);
-        if (A.pm1b_cnt) outw(A.pm1b_cnt, val);
-    } else {
-        /* 回退：QEMU i440fx PIIX4 固定 PM1a_CNT=0x604，S5=0 */
-        outw(0x604, 0x2000);
+static int write_byte_reg(byte_reg_t r,uint8_t value) {
+    if(!r.address)return -1;
+    if(r.space==GAS_SPACE_IO) {
+        outb((uint16_t)r.address,value);
+        return 0;
     }
-    /* 机器应已断电；没断就停死在这，别返回到已半关的调用方 */
-    for (;;) asm volatile("cli; hlt");
+    if(paging_map(ACPI_MMIO_VA,r.address&~0xfffu,PAGING_MMIO_FLAGS)!=0)return -1;
+    *(volatile uint8_t *)(ACPI_MMIO_VA+(r.address&0xfffu))=value;
+    paging_unmap(ACPI_MMIO_VA);
+    return 0;
+}
+
+static void wait_power(void) {
+    uint32_t start=g_pit_ticks;
+    for(uint32_t n=0;n<16000000u && g_pit_ticks-start<500u;n++)
+        asm volatile("pause");
+}
+
+void acpi_reboot(void) {
+    if(!A.reset.address)return;
+    dmesg_write("ACPI: reboot via FADT RESET_REG");
+    if(write_byte_reg(A.reset,A.reset_value)==0)wait_power();
+}
+
+void acpi_shutdown(void) {
+    if(!A.ready)return;
+    if(A.sleep.address){
+        dmesg_write("ACPI: power off via hardware-reduced S5");
+        if(write_byte_reg(A.sleep,(uint8_t)((A.slp_typa<<2)|0x20u))==0)wait_power();
+        return;
+    }
+    uint16_t a=inw(A.pm1a_cnt);
+    if(a==0xffffu)return;
+    if(!(a&1u)){
+        if(!A.smi_cmd)return;
+        outb(A.smi_cmd,A.acpi_enable);
+        uint32_t start=g_pit_ticks;
+        for(uint32_t n=0;n<8000000u && g_pit_ticks-start<500u;n++){
+            a=inw(A.pm1a_cnt);
+            if(a==0xffffu || (a&1u))break;
+        }
+        if(a==0xffffu || !(a&1u))return;
+    }
+    const uint16_t sleep_mask=(uint16_t)((7u<<10)|(1u<<13));
+    a=(uint16_t)((a&~sleep_mask)|(A.slp_typa<<10));
+    uint16_t b=0;
+    if(A.pm1b_cnt){
+        b=inw(A.pm1b_cnt);
+        if(b==0xffffu)return;
+        b=(uint16_t)((b&~sleep_mask)|(A.slp_typb<<10));
+    }
+    dmesg_write("ACPI: power off via PM1 S5");
+    outw(A.pm1a_cnt,a);
+    if(A.pm1b_cnt)outw(A.pm1b_cnt,b);
+    outw(A.pm1a_cnt,(uint16_t)(a|(1u<<13)));
+    if(A.pm1b_cnt)outw(A.pm1b_cnt,(uint16_t)(b|(1u<<13)));
+    wait_power();
 }
