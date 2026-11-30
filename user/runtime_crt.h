@@ -3,6 +3,9 @@
 
 #include <stddef.h>
 #include "runtime_threads.h"
+#ifdef CERULIA_USE_STDLIB_DECLS
+#include <stdlib.h> /* declarations only; symbols still come from the Cerulia CRT */
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,6 +18,7 @@ extern "C" {
  * The application supplies main with C linkage, even in freestanding C++. */
 int main(int argc, char **argv, char **envp);
 extern char **environ;
+#ifndef CERULIA_USE_STDLIB_DECLS
 void *malloc(size_t bytes) CERULIA_NOEXCEPT;
 void *aligned_alloc(size_t alignment, size_t bytes) CERULIA_NOEXCEPT;
 void *calloc(size_t count, size_t bytes) CERULIA_NOEXCEPT;
@@ -24,6 +28,7 @@ int atexit(void (*fn)(void)) CERULIA_NOEXCEPT;
 __attribute__((noreturn)) void exit(int code) CERULIA_NOEXCEPT;
 __attribute__((noreturn)) void _Exit(int code) CERULIA_NOEXCEPT;
 __attribute__((noreturn)) void abort(void) CERULIA_NOEXCEPT;
+#endif
 
 /* Like cerulia_thread_start, but drains this thread's C++ TLS destructors
  * on a normal return. The start packet already passed to the kernel is

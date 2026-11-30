@@ -50,10 +50,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm gcc-multilib g++ clang qemu-system-x86 ovmf python3
+            nasm gcc-multilib g++-multilib clang qemu-system-x86 ovmf python3
           gcc --version | head -1
           nasm -v
           qemu-system-x86_64 --version | head -1
+          # The native synchronization test needs the 32-bit libstdc++ headers.
+          printf '#include <atomic>\n#include <chrono>\n#include <mutex>\n' | g++ -m32 -std=c++20 -x c++ -fsyntax-only -
 
       # rust_bridge.h 里 EZ_EXFAT_IMPL 默认 1 = Rust，exFAT 校验和的**生产
       # 路径**就走 *_rs；`rstest` 还要 *_zig 做三路对拍。这两个产物缺了就是
@@ -69,17 +71,7 @@ jobs:
           cargo --version
 
       - name: Install Zig 0.15.1
-        run: |
-          curl -fsSL --retry 3 -o zig.tar.xz \
-            https://ziglang.org/download/0.15.1/zig-x86_64-linux-0.15.1.tar.xz
-          echo "c61c5da6edeea14ca51ecd5e4520c6f4189ef5250383db33d01848293bfafe05  zig.tar.xz" | sha256sum -c -
-          tar -xJf zig.tar.xz
-          # $GITHUB_PATH 的改动**在同一步里不生效**（要下一步才生效），所以
-          # 这里必须用绝对路径自检；同时写 GITHUB_ENV 让 build.sh 明确拿到
-          # 它（PATH 那行是给后续步骤和人肉调试用的）。
-          echo "$PWD/zig-x86_64-linux-0.15.1" >> "$GITHUB_PATH"
-          echo "ZIG=$PWD/zig-x86_64-linux-0.15.1/zig" >> "$GITHUB_ENV"
-          "$PWD/zig-x86_64-linux-0.15.1/zig" version
+        run: bash ci/install_zig.sh
 
       - name: Build kernel image
         shell: bash
@@ -148,17 +140,28 @@ jobs:
           EZOS_QEMU: qemu-system-x86_64
         run: python3 -u tests/test_runtime_pages.py --clang clang --log-dir temp/runtime-pages 2>&1 | tee ci-runtime-pages.log
 
+      - name: Validate hybrid USB image and locate OVMF
+        shell: bash
+        run: |
+          for fw in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
+            if [[ -r "$fw" ]]; then export EZOS_OVMF_X64="$fw"; break; fi
+          done
+          if [[ -z "${EZOS_OVMF_X64:-}" ]]; then echo "::error::No x64 OVMF firmware installed"; exit 1; fi
+          echo "EZOS_OVMF_X64=$EZOS_OVMF_X64" >> "$GITHUB_ENV"
+          python3 tools/make_usb_image.py --require-x64 --check usb-image.bin
+
       - name: USB boot and persistent storage over xHCI
         shell: bash
         env:
           EZOS_QEMU: qemu-system-x86_64
         run: |
-          for fw in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
-            if [[ -r "$fw" ]]; then export EZOS_OVMF_X64="$fw"; break; fi
-          done
-          test -n "${EZOS_OVMF_X64:-}"
-          python3 tools/make_usb_image.py --require-x64 --check usb-image.bin
           python3 -u tests/test_xhci_storage.py --image usb-image.bin --logs temp/xhci-storage 2>&1 | tee ci-xhci-storage.log
+
+      - name: Storage flush, reboot and ACPI power-off
+        shell: bash
+        env:
+          EZOS_QEMU: qemu-system-x86_64
+        run: |
           python3 -u tests/test_storage_power.py --bios-image os-image.bin --usb-image usb-image.bin --logs temp/storage-power 2>&1 | tee ci-storage-power.log
 
       - name: Show image sizes
@@ -217,7 +220,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm binutils clang gcc-multilib libc++-18-dev qemu-system-x86 ovmf python3 unzip
+            nasm binutils qemu-system-x86 ovmf python3 unzip
+
+      - name: Install Zig 0.15.1
+        run: bash ci/install_zig.sh
 
       - name: Download system build from this run
         uses: actions/download-artifact@v4
@@ -234,12 +240,8 @@ jobs:
       # The current port builds native components, not the upstream Chromium browser.
       - name: Build native Skia skcms and V8 platform components
         run: |
-          mkdir -p temp/chromium/bin
-          {
-            python3 tools/build_chromium_skcms.py -o temp/chromium/bin/SKCMS.ELF
-            python3 tools/build_v8_page_probe.py -o temp/chromium/bin/V8PAGES.ELF
-            python3 tools/build_v8_page_probe.py --platform -o temp/chromium/bin/V8PLAT.ELF
-          } 2>&1 | tee temp/chromium/build.log
+          mkdir -p temp/chromium
+          python3 -u tools/build_chromium_port.py 2>&1 | tee temp/chromium/build.log
 
       - name: Test native Skia component in BIOS and UEFI
         run: |

@@ -57,7 +57,7 @@ def boot(image, disk, logs, kind):
                 assert expected <= wall <= expected + 30_000, (wall, expected)
                 print(f"RTC expected base {expected}, guest {wall}", flush=True)
             assert pmm() == before, "platform leaked physical pages"
-            monitor.type_line("shutdown")
+            monitor.quit()
             assert vm.wait(timeout=20) == 0
             print(f"PASS {kind}: cooperative V8 API and UTC clock or explicit rejection", flush=True)
         finally:

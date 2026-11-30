@@ -105,7 +105,7 @@ def run(q, serial, logs, *, baseline=False):
     leave(USER_PROMPT)
     inputs(q, serial, "cat CHROM.OK", MARKER.decode(), USER_PROMPT)
     inputs(q, serial, "su root", ROOT_PROMPT)
-    q.type_line("shutdown")
+    inputs(q, serial, "sync", "Storage sync complete.", ROOT_PROMPT)
 
 
 def main():
@@ -138,8 +138,7 @@ def main():
                 serial = SerialReader(sp)
                 q = Qmp(qp)
                 run(q, serial, a.logs, baseline=a.baseline)
-                if a.baseline:
-                    q.type_line("shutdown")
+                q.quit()
                 assert vm.wait(timeout=20) == 0
             finally:
                 if serial:

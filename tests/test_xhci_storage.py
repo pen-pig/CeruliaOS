@@ -22,6 +22,12 @@ def boot(image, disk, logs, case, *, disconnect=False):
     protect = case == "protected"
     fat16 = case == "fat16"
     qmp_port, serial_port = alloc_port(2)
+    # QEMU 8.2 accepts the block-size options on usb-storage but may not
+    # propagate them to its implicit SCSI disk. Set geometry on the actual LUN.
+    data_device = (["-device", "usb-bot,id=datausb,bus=usb.0,port=2",
+                    "-device", "scsi-hd,bus=datausb.0,drive=data,logical_block_size=4096,physical_block_size=4096"]
+                   if protect else
+                   ["-device", "usb-storage,id=datausb,bus=usb.0,port=2,drive=data"])
     cmd = [qemu_exe(), "-machine", "q35", "-m", "128", "-display", "none", "-nic", "none",
            "-drive", f"if=pflash,format=raw,readonly=on,file={ovmf_x64_fd()}",
            "-serial", f"tcp:127.0.0.1:{serial_port},server,wait",
@@ -30,8 +36,7 @@ def boot(image, disk, logs, case, *, disconnect=False):
            "-drive", f"if=none,format=raw,readonly={'off' if protect else 'on'},id=boot,file={image}",
            "-device", "usb-storage,id=bootusb,bus=usb.0,port=1,drive=boot,bootindex=1",
            "-drive", f"if=none,format=raw,cache=writethrough,id=data,file={disk}",
-           "-device", "usb-storage,id=datausb,bus=usb.0,port=2,drive=data"
-                       + (",logical_block_size=4096,physical_block_size=4096" if protect else ""),
+           *data_device,
            "-device", "usb-kbd,id=keyboard,bus=usb.0,port=3"]
     print("command:", subprocess.list2cmdline(cmd), flush=True)
     with subprocess.Popen(cmd, cwd=ROOT) as vm:

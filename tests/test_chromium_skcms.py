@@ -148,7 +148,9 @@ def exercise(image, elf, artifacts, label, *, uefi=False, baseline=False):
                     run("exec /SKCMS.ELF /IN.RGBA /SIZE.PPM 63 64 srgb", "input size does not match", 4)
                     run("exec /SKCMS.ELF /IN.RGBA /KEEP.PPM 64 64 srgb", "cannot create new output", 6)
                     run("sync", "Storage sync complete.")
-                send("shutdown")
+                # ACPI shutdown is covered by test_storage_power; the pixel
+                # test only needs the data volume flushed before QEMU exits.
+                q.quit()
                 assert vm.wait(timeout=18) == 0
             finally:
                 if serial:

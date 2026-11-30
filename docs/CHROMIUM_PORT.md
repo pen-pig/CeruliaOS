@@ -4,6 +4,8 @@
 
 ## 桌面快捷方式与 CI
 
+- 默认 `build_and_test.bat`、`build_and_test_ninja.bat`（含 build-only 和 VMware），以及 `build_and_test.sh`，都会调用与 CI 相同的 `tools/build_chromium_port.py`，使用 Zig 0.15.1、NASM 和 i386 ELF 链接器构建 `temp/chromium/bin` 下的三个原生组件。Windows 不需要额外安装 WSL 或 Visual C++ 来编译这些 ELF；系统的 Rust 宿主工具链要求不变。若明确只想构建系统，可设置 `EZOS_SKIP_CHROMIUM=1`。
+- 默认构建使用 Zig 0.15.1 自带的 C/C++ 声明及其 libc++ shared/weak pointer 实现，不链接宿主 CRT、运行库或动态加载器。下面单独调试旧工具入口的命令仍使用 libc++ 18。
 - 在 CeruliaOS 桌面双击 **Chromium**：管理员从挂载数据卷的 `/CHROMIUM.ELF` 启动；普通用户从自己的主目录启动同名文件，不会回退到管理员文件。须由用户安装可信的 Cerulia/i386 静态 ELF。目前系统镜像不包含 Chromium 可执行文件；未安装或装载失败时会显示提示，不会启动内置 Browser 作为替代。
 - CI 的 `chromium` job 复用主构建已校验的 BIOS/USB 镜像，单独构建 Skia skcms 和 V8 两个适配探针，并测试桌面快捷方式。产物 `chromium-port-components` 不是完整 Chromium，也不能重命名为 `CHROMIUM.ELF` 当浏览器用。系统发布只依赖主构建。
 

@@ -60,7 +60,6 @@ exit /b %ERRORLEVEL%
 echo build-only mode: QEMU not launched.
 call "%~dp0build_and_test_ninja.bat" build-only
 if errorlevel 1 goto error
-pause
 exit /b 0
 
 :clean

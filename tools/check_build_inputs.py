@@ -21,7 +21,7 @@ KERNEL = "kernel_raw.bin"
 RELEASE_INPUTS = (
     ".github/workflows/main.yml", ".gitattributes", ".githooks/pre-commit", ".githooks/pre-push",
     "tools/check_build_inputs.py", "tests/test_build_inputs.py",
-    "ci/build.sh", "ci/smoke.sh", "ci/smoke_guest.py", "tests/test_image.py",
+    "ci/build.sh", "ci/install_zig.sh", "ci/smoke.sh", "ci/smoke_guest.py", "tests/test_image.py",
     "tests/test_runtime_fpu.py", "tests/runtime_fpu_probe.asm", "tests/runtime_vm_probe.asm",
     "tests/runtime_ipc_probe.asm", "tests/runtime_thread_probe.asm",
     "tests/runtime_thread_c_probe.c", "tests/runtime_elf_tls_probe.c", "user/runtime_threads.h",
@@ -48,7 +48,8 @@ RELEASE_INPUTS = (
     "ezos_env.py", "tests/test_xhci_storage.py", "tests/test_boot_compat.py",
     "tests/ref_exfat.py", "tests/ref_fat.py", "tests/ezos_qemu.py", "tests/test_nvme.py", "tests/test_foundation.py",
     "tests/test_storage_power.py", "uefi/build-llvm.sh", "uefi/main.c", "uefi/efi.h",
-    "tests/test_chromium_skcms.py", "tools/build_chromium_skcms.py", "docs/CHROMIUM_PORT.md",
+    "tests/test_chromium_skcms.py", "tools/build_chromium_skcms.py",
+    "tools/build_chromium_port.py", "docs/CHROMIUM_PORT.md",
     "tests/test_chromium_desktop.py", "tests/chromium_desktop_probe.asm",
     "tests/test_desktop_accounts.py", "tests/test_accounts.py",
     "user/skcms_port/main.cpp", "user/skcms_port/include/assert.h",

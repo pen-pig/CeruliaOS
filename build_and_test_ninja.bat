@@ -52,9 +52,15 @@ rem Python's PATH changes do not propagate back to this batch process.
 for /f "delims=" %%L in ('""%PYEXE%" tools\gen_ninja.py --linker-dir"') do (
     set "PATH=%%L;%PATH%"
     for %%V in ("%%L\..\..\..\..\..\..\..\Common7\Tools\VsDevCmd.bat") do set "EZOS_VSDEV=%%~fV"
+    for %%V in ("%%L\..\..\..\lib\x64") do set "EZOS_MSVCLIB=%%~fV"
 )
 rem Host build scripts also link against SDK import libraries (kernel32.lib).
-if not defined VSCMD_VER if defined EZOS_VSDEV if exist "%EZOS_VSDEV%" call "%EZOS_VSDEV%" -arch=x64 -no_logo
+rem Load the SDK core without downloading vcpkg or running other VS extensions.
+if not defined VSCMD_VER if defined EZOS_VSDEV if exist "%EZOS_VSDEV%" (
+    call "%EZOS_VSDEV%" -arch=x64 -no_logo -no_ext
+    if errorlevel 1 exit /b 1
+)
+if defined EZOS_MSVCLIB if exist "%EZOS_MSVCLIB%\libcmt.lib" set "LIB=%EZOS_MSVCLIB%;%LIB%"
 set "NINJA=%~dp0ninja.exe"
 if not exist "%NINJA%" (
     where ninja >nul 2>nul
@@ -68,6 +74,17 @@ if not exist "%NINJA%" (
 
 rem ===== parallel build -j = CPU logical cores =====
 set "NINJA_JOBS=%NUMBER_OF_PROCESSORS%"
+if "%EZOS_SKIP_RUSTZIG%"=="" (
+    echo [kernel] Rust and Zig are incremental. Ninja only prints CARGO/ZIG when rebuilding them.
+) else (
+    echo [kernel] EZOS_SKIP_RUSTZIG bypasses toolchain checks; the kernel still links Rust and Zig outputs.
+)
+if "%EZOS_SKIP_CHROMIUM%"=="1" (
+    echo [Chromium port] skipped by EZOS_SKIP_CHROMIUM=1.
+) else (
+    "%PYEXE%" -u tools\build_chromium_port.py
+    if errorlevel 1 exit /b 1
+)
 if /i "%~1"=="vmware" goto vmware
 if "%BUILD_ONLY%"=="1" (
     echo [build-only] ninja -j%NINJA_JOBS% building os-image.bin, no QEMU...

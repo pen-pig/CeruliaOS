@@ -68,7 +68,7 @@ def exercise(image, disk, logs, baseline, v8):
                 else:
                     print("PASS sparse VM: alignment, OOM, gaps, fork, workers, page faults and PMM cleanup",
                           flush=True)
-            monitor.type_line("shutdown")
+            monitor.quit()
             assert vm.wait(timeout=20) == 0
         finally:
             if serial:
