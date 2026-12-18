@@ -22,9 +22,11 @@ REVISIONS = {
 # Bind archive builds to the same DEPS and pristine patch inputs as Git builds.
 # This checks the files we change, not the provenance of an entire archive.
 DEPS_HASH = "593bf741b30af2e69e294bc47b8e773b97c273bf1f9f841a72a1908659244f41"
-BROWSER_INPUTS = "dd67e11033d7e21b72456eedfa4966e51bf498032305416daf7445494ea1eee2"
+BROWSER_INPUTS = "a13cf5fbce5ede959c8e556ac0272d6a0b0d2bd9a567b1e196009cb392d6f572"
 RUST_INPUTS = "a45dc9581ef2228e0b551a232a95131988a7aba5777888470259ff909788bdf3"
 DEPENDENCY_INPUTS = {
+    "v8/src/wasm/std-object-sizes.h":
+        "99ec7966e448ee48bb56c1a1b69629f4c4ba13f02cdd51bb3f92986eadab0b08",
     "v8/src/base/debug/stack_trace.cc":
         "1a3cce7f1bac5223b7c3e2990742282363c0f657622185a8867d685ff23b0d0b",
     "v8/tools/metagen/metagen.py":
