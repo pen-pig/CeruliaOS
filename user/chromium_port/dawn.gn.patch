@@ -1,0 +1,65 @@
+--- a/src/dawn/common/BUILD.gn
++++ b/src/dawn/common/BUILD.gn
+@@ -152,7 +152,8 @@
+ # This GN file is discovered by all Chromium builds, but common doesn't support
+ # all of Chromium's OSes so we explicitly make the target visible only on
+ # systems we know Dawn is able to compile on.
+-if (is_win || is_linux || is_chromeos || is_mac || is_fuchsia || is_android ||
++if (current_os == "cerulia" || is_win || is_linux || is_chromeos || is_mac ||
++    is_fuchsia || is_android ||
+     is_ios || is_wasm) {
+   static_library("common") {
+     sources = [
+diff --git a/src/utils/platform.h b/src/utils/platform.h
+--- a/src/utils/platform.h
++++ b/src/utils/platform.h
+@@ -85,6 +85,10 @@
+ #else
+ #error "Unsupported Apple platform."
+ #endif
++
++#elif defined(__cerulia__)
++#define DAWN_PLATFORM_IS_CERULIA 1
++#define DAWN_PLATFORM_IS_POSIX 1
+ 
+ #elif defined(__Fuchsia__)
+ #define DAWN_PLATFORM_IS_FUCHSIA 1
+diff --git a/src/dawn/common/SystemUtils.cpp b/src/dawn/common/SystemUtils.cpp
+--- a/src/dawn/common/SystemUtils.cpp
++++ b/src/dawn/common/SystemUtils.cpp
+@@ -52,6 +52,10 @@
+ 
+ #include <array>
+ 
++#if DAWN_PLATFORM_IS(CERULIA)
++extern "C" const char* cerulia_executable_path(void);
++#endif
++
+ namespace dawn {
+ 
+ #if DAWN_PLATFORM_IS(WINDOWS)
+@@ -145,6 +149,13 @@
+     buffer[size] = '\0';
+     return buffer.data();
+ }
++#elif DAWN_PLATFORM_IS(CERULIA)
++std::optional<std::string> GetExecutablePath() {
++    if (const char* path = cerulia_executable_path()) {
++        return std::string(path);
++    }
++    return {};
++}
+ #elif DAWN_PLATFORM_IS(FUCHSIA)
+ std::optional<std::string> GetExecutablePath() {
+     // UNIMPLEMENTED
+@@ -199,6 +210,10 @@
+     const HMODULE module = reinterpret_cast<HMODULE>(&__ImageBase);
+     return GetHModulePath(module);
+ #endif
++}
++#elif DAWN_PLATFORM_IS(CERULIA)
++std::optional<std::string> GetModulePath() {
++    return GetExecutablePath();
+ }
+ #elif DAWN_PLATFORM_IS(FUCHSIA)
+ std::optional<std::string> GetModulePath() {

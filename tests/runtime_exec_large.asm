@@ -9,11 +9,27 @@ db 0x7f, "ELF", 1, 1, 1
 times 9 db 0
 dw 2, 3
 dd 1, entry, ph - $$, 0, 0
-dw ph - $$, entry - ph, 1, 0, 0, 0
+dw ph - $$, 32, (entry - ph) / 32, 0, 0, 0
 ph:
-dd 1, 0, $$, $$, end - $$, end - $$, 5, 4096
+dd 1, entry - $$, entry, entry, end - entry, end - entry, 5, 4096
+%ifdef REUSE_FILE_PAGE
+; This writable segment reads bytes also used by the first, RX segment.
+dd 1, sentinel - $$, sentinel + 0x200000, 0, 4, 4, 6, 4096
+%endif
+%ifdef FAIL_AFTER_CODE
+dd 1, 0, 0x11000000, 0, 0, 0x02000000, 6, 4096
+%endif
 
 entry:
+    cmp dword [$$], 0                 ; discard the file header before PT_LOAD
+    jne fail
+    cmp dword [end], 0                ; do not expose post-segment file data
+    jne fail
+%ifdef REUSE_FILE_PAGE
+    cmp dword [sentinel + 0x200000], 0x12349876
+    jne fail
+    mov dword [sentinel + 0x200000], 0
+%endif
     cmp byte [payload], 0x6d
     jne fail
     cmp byte [payload + 65536], 0x6d
@@ -53,3 +69,6 @@ sentinel: dd 0x12349876
 uninitialized: dd 0xfeedface ; present on disk but beyond ValidDataLength
 %endif
 end:
+%ifndef NO_FAT_CHAIN
+    dd 0x11223344
+%endif

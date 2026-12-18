@@ -162,7 +162,9 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
     /* ---- 2) 装载 ELF（映射 + 拷贝 + 清 bss + W^X） ---- */
     elf_image_t img;
     ewhy = 0;
-    int load_rc = elf_load(&source.input, pd_phys, &img, &ewhy);
+    int load_rc = source.frames
+        ? elf_load_staged(source.frames, source.input.size, pd_phys, &img, &ewhy)
+        : elf_load(&source.input, pd_phys, &img, &ewhy);
     release_source(&source);
     if (load_rc != 0) {
         paging_user_destroy(pd_phys);
@@ -171,7 +173,11 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
     }
 
     /* ---- 3) 用户栈：连续物理页，整块清零后才交出去 ---- */
-    const uint32_t stack_pages = web ? 32u : USER_STACK_PAGES;
+    /* The compiler in the wide-image ABI uses large native stack frames.
+     * Keep compact utilities on their original small stack. Match the
+     * validated entry address, not a filename or filesystem origin. */
+    const uint32_t stack_pages = img.entry >= USER_IMAGE_WIDE_BASE
+        ? USER_WIDE_STACK_PAGES : (web ? 32u : USER_STACK_PAGES);
     const uint32_t extra = elf_tls_stack_extra(&img.tls);
     const uint32_t pages = stack_pages + (extra + PAGE_SIZE - 1u) / PAGE_SIZE;
     const uint32_t stack_base = USER_STACK_TOP - pages * PMM_PAGE_SIZE;
@@ -260,9 +266,10 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
         tp->web = web;
     }
 
-    irq_restore(irq);
-
+    /* Publish directly into the caller's kernel slot before the child can
+     * run, including the desktop's process authorization slot. */
     *out_pid = pid;
+    irq_restore(irq);
     return 0;
 
     #undef FAIL

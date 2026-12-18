@@ -924,6 +924,26 @@ int fs_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, vo
     return -1;
 }
 
+int fs_read_range_into(const char *name, uint32_t offset, uint32_t max_size,
+                       file_sink_fn sink, void *ctx) {
+    char full[256];
+    if (!sink || max_size > 0x7fffffffu || fs_resolve_path(name, full, sizeof(full)) != 0 ||
+        fs_check_read(full) != 0) return -1;
+    if (sysvol_is_path(full)) {
+        int idx = sysvol_lookup(full);
+        if (idx < 0) return -1;
+        const sysvol_entry_t *e = &sysvol_table[idx];
+        if (offset >= e->size) return 0;
+        uint32_t n = e->size - offset;
+        if (n > max_size) n = max_size;
+        if (n && sink(ctx, 0, sysvol_blob + e->off + offset, n) != 0) return -1;
+        return (int)n;
+    }
+    if (fs_type_cur == FS_EXFAT) return exfat_read_range_into(full, offset, max_size, sink, ctx);
+    if (fs_is_fat()) return fat_read_range_into(full, offset, max_size, sink, ctx);
+    return -1;
+}
+
 uint32_t fs_get_file_size(const char *name) {
     char full[256];
     if (fs_resolve_path(name, full, sizeof(full)) != 0) return 0;

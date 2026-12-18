@@ -1,0 +1,32 @@
+target_os = "cerulia"
+target_cpu = "x86"
+is_component_build = false
+is_debug = false
+# The Cerulia toolchain opts out of Linux sysroots. Keep the pinned
+# Debian sysroot for the separate Linux host toolchain.
+symbol_level = 0
+# The target compiler is the freestanding SDK, not Chromium's plugin build.
+clang_use_chrome_plugins = false
+clang_use_unsafe_buffers_plugin = false
+use_custom_libcxx = true
+use_remoteexec = false
+# Keep Chromium's in-process tracing, not a host system tracing daemon.
+enable_perfetto_ipc = false
+enable_perfetto_trace_processor_httpd = false
+# Software compositing on Cerulia. The Linux snapshot tools don't need
+# OpenGL or a WebGPU device either.
+use_dawn = false
+skia_use_dawn = false
+dawn_enable_desktop_gl = false
+dawn_enable_opengles = false
+# No Vulkan ICD or runtime dynamic loader in the static guest. Dawn's
+# independent fallback otherwise builds an unusable libvk_swiftshader.so.
+dawn_use_swiftshader = false
+dawn_enable_vulkan = false
+angle_enable_swiftshader = false
+enable_swiftshader = false
+enable_vulkan = false
+angle_shared_libvulkan = false
+angle_enable_vulkan = false
+# No native OpenGL display on the software-only Ozone target.
+angle_enable_gl = false

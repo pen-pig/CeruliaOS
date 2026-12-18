@@ -72,6 +72,7 @@
 #define USER_IMAGE_WIDE_END  0x40000000u
 #define USER_STACK_TOP  0x00800000u              /* 栈顶，向下增长 */
 #define USER_STACK_PAGES 4u                      /* 16KB 用户栈 */
+#define USER_WIDE_STACK_PAGES 256u               /* 1 MiB, excluding ELF TLS */
 
 void syscall_init(void);
 

@@ -28,7 +28,9 @@ RELEASE_INPUTS = (
     "tests/runtime_sync_probe.cpp", "tests/runtime_exec_large.asm", "user/runtime_sync.h",
     "tests/runtime_wide_elf_probe.cpp",
     "tests/test_runtime_pages.py", "tests/runtime_pages_probe.c", "user/runtime_pages.h",
+    "tests/test_runtime_filemap.py", "tests/runtime_filemap_probe.c", "user/runtime_filemap.h",
     "tests/v8_page_allocator_probe.cpp", "tools/build_v8_page_probe.py",
+    "tools/v8_startup_asset.py", "user/v8_platform/startup_asset.h", "user/v8_platform/startup_asset.c",
     "tests/v8_platform_probe.cpp", "tests/test_v8_platform.py",
     "user/v8_platform/page_allocator.cpp", "user/v8_platform/page_allocator.h",
     "user/v8_platform/cooperative_platform.cpp", "user/v8_platform/cooperative_platform.h",
@@ -50,7 +52,33 @@ RELEASE_INPUTS = (
     "tests/test_storage_power.py", "uefi/build-llvm.sh", "uefi/main.c", "uefi/efi.h",
     "tests/test_chromium_skcms.py", "tools/build_chromium_skcms.py",
     "tools/build_chromium_port.py", "docs/CHROMIUM_PORT.md",
+    "tools/build_chromium_native.py", "user/chromium_abi_note.S", "user/user.ld",
+    "tools/configure_chromium_native.py", "tools/build_chromium_sdk.sh",
+    "tools/make_ozone_cerulia_overlay.py", "user/ozone_port/cerulia_software_canvas.cc",
+    "user/ozone_port/cerulia_software_canvas.h", "user/chromium_port/args.gn",
+    "user/chromium_port/browser.gn.patch", "user/chromium_port/dawn.gn.patch",
+    "user/chromium_port/ffmpeg.gn.patch", "user/chromium_port/perfetto.gn.patch",
+    "user/chromium_port/v8.gn.patch",
+    "user/chromium_port/webrtc.gn.patch", "user/chromium_port/angle.gn.patch",
+    "user/chromium_port/rust-toolchain.gn.patch", "user/chromium_port/native_clock.c",
+    "user/chromium_port/native_events.c", "tests/chromium_events.cpp",
+    "user/chromium_port/native_sync.c", "user/chromium_port/native_vm.c",
+    "user/chromium_port/native_process.c",
+    "user/chromium_port/native_assets.c", "user/chromium_port/native_assets.h",
+    "tests/test_chromium_native.py",
+    "build_and_test.bat", "build_and_test_ninja.bat", "build_and_test.sh",
     "tests/test_chromium_desktop.py", "tests/chromium_desktop_probe.asm",
+    "tests/test_desktop_surface.py", "tests/desktop_surface_probe.c", "user/desktop_surface.h",
+    "tests/ozone_frame_probe.cpp", "user/ozone_port/pack_bgra.h",
+    "user/ozone_port/input_values.h",
+    "tools/build_libcxx_threads.py", "tests/test_libcxx_threads.py", "tests/libcxx_threads_probe.cpp",
+    "user/libcxx_port/__external_threading", "user/libcxx_port/native_threads.cpp",
+    "user/libcxx_port/signed_div.c", "user/libcxx_port/native_fenv.c",
+    "tools/build_guest_libc.py", "tools/build_v8_bootstrap.py", "third_party/webjs/musl-1.2.5.tar.gz",
+    "tools/build_v8_guest_support.py", "tools/build_v8_guest_startup.py", "tools/link_v8_guest_shell.py",
+    "tools/build_v8_native_sync.py", "tools/v8_startup_asset.py", "tests/v8_guest_startup_probe.cpp",
+    "user/v8_platform/base_os_startup.cpp", "user/v8_platform/base_os_memory.cpp", "user/v8_platform/base_sampler.cpp",
+    "user/libcxx_port/native_stdio.c", "user/libcxx_port/native_nothrow.cpp", "user/libcxx_port/native_abort.cpp",
     "tests/test_desktop_accounts.py", "tests/test_accounts.py",
     "user/skcms_port/main.cpp", "user/skcms_port/include/assert.h",
     "user/skcms_port/include/stdlib.h", "user/skcms_port/include/string.h",
@@ -247,6 +275,10 @@ def missing_inputs(files: DiskInputs | GitInputs, edges: dict[str, Edge], target
             for raw in QUOTED_INCLUDE.findall(files.read(source)):
                 # QuickJS headers live inside the source archive checked by the Ninja graph.
                 if source == "user/webjs.c" and raw == "quickjs.h":
+                    continue
+                # The Ozone overlay is compiled inside the pinned Chromium tree.
+                if source == "user/ozone_port/cerulia_software_canvas.h" and raw in (
+                        "base/memory/weak_ptr.h", "ui/gfx/native_ui_types.h"):
                     continue
                 require((path((directory / raw).as_posix()), path(f"{search_root}/{raw}")),
                         source, recurse=True)

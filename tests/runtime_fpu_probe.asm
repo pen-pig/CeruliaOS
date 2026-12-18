@@ -62,7 +62,8 @@ entry:
     sub esp, 64
     mov eax, SYS_RUNTIME_CAPS
     int 0x80
-    cmp eax, (EXPECT_CAPS | 0xFFF8)
+    and eax, 0x1FFFF  ; ignore future ABI additions, still check CPU bits exactly
+    cmp eax, (EXPECT_CAPS | 0x1FFF8)
     jne failure
 %ifdef SIMD_FAULT
     ; Leave live SIMD state when the user process is killed. This checks

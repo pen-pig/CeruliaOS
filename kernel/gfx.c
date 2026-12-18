@@ -758,6 +758,30 @@ void gfx_bitmap565(int x,int y,int w,int h,const uint16_t *src,int sw,int sh){
     }
 }
 
+void gfx_xrgb_span(int x, int y, const uint32_t *pixels, int count) {
+    if (y < 0 || y >= GFX_H || count <= 0) return;
+    int l = x < 0 ? 0 : x, r = x + count;
+    if (r > GFX_W) r = GFX_W;
+    if (clip_w > 0) {
+        if (y < clip_y || y >= clip_y + clip_h) return;
+        if (l < clip_x) l = clip_x;
+        if (r > clip_x + clip_w) r = clip_x + clip_w;
+    }
+    for (int i = l; i < r; ++i) {
+        unsigned off = (unsigned)y * gfx_stride + i;
+        uint32_t p = pixels[i - x];
+        unsigned red = (p >> 16) & 255, green = (p >> 8) & 255, blue = p & 255;
+        if (gfx_bpp == 4)
+            ((uint32_t *)gfx_fb)[off] = 0xff000000u | (green << 8) |
+                (gfx_fmt ? (red << 16) | blue : (blue << 16) | red);
+        else if (gfx_bpp == 2)
+            ((uint16_t *)gfx_fb)[off] = rgb565(red, green, blue);
+        else
+            gfx_fb[off] = (red >= 128 ? 4 : 0) | (green >= 128 ? 2 : 0) |
+                          (blue >= 128 ? 1 : 0) | (red + green + blue >= 520 ? 8 : 0);
+    }
+}
+
 void gfx_rgb_fill(int x,int y,int w,int h,uint32_t rgb){
     if(w<=0||h<=0)return;
     if(gfx_bpp==1){

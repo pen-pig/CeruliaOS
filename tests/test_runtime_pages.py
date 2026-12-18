@@ -18,7 +18,7 @@ from tools import gen_diskimg
 from tools.build_native_cxx import build
 
 
-def exercise(image, disk, logs, baseline, v8):
+def exercise(image, disk, logs, baseline, v8, libbase=False):
     qmp, com = alloc_port(2)
     command = [qemu_exe(), "-machine", "pc", "-m", "128", "-display", "none", "-nic", "none",
                "-drive", f"format=raw,snapshot=on,index=0,file={image}",
@@ -50,11 +50,13 @@ def exercise(image, disk, logs, baseline, v8):
             if baseline:
                 s = app()
                 assert "PAGES unavailable" in s and "code 77" in s, s
-                feature = "V8 page allocator ABI" if v8 else "sparse reservation ABI"
+                feature = ("V8 libbase suffix-release ABI" if libbase else
+                           "V8 page allocator ABI" if v8 else "sparse reservation ABI")
                 print(f"PASS baseline: old kernel has no {feature}", flush=True)
             else:
                 initial = pmm()
-                marker = "V8 PageAllocator adapter PASS" if v8 else "PAGES reservation PASS"
+                marker = ("V8 libbase PageAllocator PASS" if libbase else
+                          "V8 PageAllocator adapter PASS" if v8 else "PAGES reservation PASS")
                 for _ in range(2):
                     s = app()
                     assert marker in s and "code 0" in s, s
@@ -62,7 +64,10 @@ def exercise(image, disk, logs, baseline, v8):
                     s = app(case)
                     assert marker in s and "User process fault: #PF" in s and "code 142" in s, s
                 assert pmm() == initial, "PMM usage changed after sparse exit/fault"
-                if v8:
+                if libbase:
+                    print("PASS real V8 libbase PageAllocator: protection, suffix reuse, decommit, "
+                          "worker boundary and PMM cleanup", flush=True)
+                elif v8:
                     print("PASS actual V8 PageAllocator API: mixed ranges, preserved no-access backing, "
                           "decommit, trim, fork, worker rollback, page faults and PMM cleanup", flush=True)
                 else:
@@ -88,10 +93,14 @@ def main():
     p.add_argument("--elf", type=Path)
     p.add_argument("--clang")
     p.add_argument("--baseline", action="store_true")
-    p.add_argument("--v8", action="store_true", help="test the V8 API adapter ELF instead of the syscall probe")
+    kind = p.add_mutually_exclusive_group()
+    kind.add_argument("--v8", action="store_true", help="test the V8 API adapter ELF")
+    kind.add_argument("--libbase", action="store_true", help="test the upstream V8 libbase allocator ELF")
     a = p.parse_args()
     if a.v8 and not a.elf:
         p.error("--v8 requires an ELF from tools/build_v8_page_probe.py")
+    if a.libbase and not a.elf:
+        p.error("--libbase requires an ELF from tools/build_v8_base_memory.py")
     with tempfile.TemporaryDirectory(prefix="cerulia-pages-") as work:
         path = Path(work)
         elf = a.elf or build([ROOT / "tests/runtime_pages_probe.c"], path / "PAGEVM.ELF",
@@ -102,7 +111,7 @@ def main():
                           return_value=[*gen_diskimg.exfat_files(), ("PAGEVM.ELF", data)]):
             gen_diskimg.gen_exfat(disk)
         assert Exfat(disk).read_path("/PAGEVM.ELF") == data
-        exercise(a.image.resolve() if a.image else image_path(), disk, a.log_dir, a.baseline, a.v8)
+        exercise(a.image.resolve() if a.image else image_path(), disk, a.log_dir, a.baseline, a.v8, a.libbase)
 
 
 if __name__ == "__main__":

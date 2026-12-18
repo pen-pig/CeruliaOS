@@ -87,6 +87,10 @@ int      fs_read_file(const char *name, uint8_t *buffer, uint32_t max_size);
  * serializes the file-size/read snapshot with fs_operation_lock(). */
 int      fs_has_file_sink(void);
 int      fs_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx);
+/* Read starting at offset; sink offsets are relative to the requested range.
+ * Supports FAT/exFAT and the system volume. Caller holds fs_operation_lock(). */
+int      fs_read_range_into(const char *name, uint32_t offset, uint32_t max_size,
+                            file_sink_fn sink, void *ctx);
 uint32_t fs_get_file_size(const char *name);
 int      fs_create_file(const char *name, const uint8_t *data, uint32_t size);
 int      fs_delete_file(const char *name);

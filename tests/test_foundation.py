@@ -40,13 +40,13 @@ def fat_layout():
     return params, fat, root * 512, data * 512
 
 
-def make_fat16(disk):
+def make_fat16(disk, extra_entries=()):
     img.gen_fat(disk, 16)
     params, fat, root, data = fat_layout()
     volume = bytearray(disk.read_bytes())
     entries = [(b"TARGET  TXT", b"volume-two-original", None),
                (b"BIG     BIN", BIG, None), (b"LIMIT   BIN", LIMIT, None),
-               (b"SHORT   BIN", b"broken chain", 4096)]
+               (b"SHORT   BIN", b"broken chain", 4096), *extra_entries]
     cluster = 4  # skip README and the LFN sample
     off = root
     while volume[off]:

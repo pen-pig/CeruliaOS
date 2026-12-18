@@ -140,6 +140,13 @@ jobs:
           EZOS_QEMU: qemu-system-x86_64
         run: python3 -u tests/test_runtime_pages.py --clang clang --log-dir temp/runtime-pages 2>&1 | tee ci-runtime-pages.log
 
+      - name: Native read-only resource mappings on FAT16 and exFAT
+        env:
+          EZOS_NASM: nasm
+          EZOS_LD: ld
+          EZOS_QEMU: qemu-system-x86_64
+        run: python3 -u tests/test_runtime_filemap.py --log temp/runtime-filemap/qemu.serial.log
+
       - name: Validate hybrid USB image and locate OVMF
         shell: bash
         run: |
@@ -220,7 +227,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            nasm binutils qemu-system-x86 ovmf python3 unzip
+            nasm binutils gcc-multilib make clang qemu-system-x86 ovmf python3 unzip
 
       - name: Install Zig 0.15.1
         run: bash ci/install_zig.sh
@@ -238,6 +245,15 @@ jobs:
           unzip -oj EZOS-*.zip dist/os-image.bin dist/usb-image.bin -d "$GITHUB_WORKSPACE"
 
       # The current port builds native components, not the upstream Chromium browser.
+      - name: Test native Chromium build and package gate
+        run: python3 -m unittest discover -s tests -p test_chromium_native.py
+
+      - name: Build Cerulia C runtime subset used by the modern V8 port
+        run: |
+          mkdir -p temp/chromium/stdlib
+          python3 -u tools/build_guest_libc.py --out temp/chromium/stdlib/libcerulia_c.a > temp/chromium/stdlib/libc-build.log
+          ar t temp/chromium/stdlib/libcerulia_c.a
+
       - name: Build native Skia skcms and V8 platform components
         run: |
           mkdir -p temp/chromium
@@ -263,11 +279,40 @@ jobs:
           mkdir -p temp/chromium/desktop
           python3 -u tests/test_chromium_desktop.py --logs temp/chromium/desktop 2>&1 | tee temp/chromium/desktop/qemu.log
 
+      - name: Test native desktop software window and input
+        run: |
+          mkdir -p temp/chromium/desktop-surface
+          python3 -u tests/test_desktop_surface.py --image os-image.bin --logs temp/chromium/desktop-surface 2>&1 | tee temp/chromium/desktop-surface/qemu.log
+
+      - name: Test native Ozone frame transport in BIOS and UEFI
+        run: |
+          for fw in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
+            if [[ -r "$fw" ]]; then export EZOS_OVMF_X64="$fw"; break; fi
+          done
+          test -n "${EZOS_OVMF_X64:-}"
+          mkdir -p temp/chromium/ozone-frame/{bios,uefi}
+          python3 -u tools/build_native_cxx.py --clang clang -o temp/chromium/ozone-frame/OZTEST.ELF tests/ozone_frame_probe.cpp 2>&1 | tee temp/chromium/ozone-frame/compile.log
+          python3 -u tests/test_desktop_surface.py --resize --elf temp/chromium/ozone-frame/OZTEST.ELF --image os-image.bin --logs temp/chromium/ozone-frame/bios 2>&1 | tee temp/chromium/ozone-frame/bios/qemu.log
+          python3 -u tests/test_desktop_surface.py --resize --uefi --elf temp/chromium/ozone-frame/OZTEST.ELF --image usb-image.bin --logs temp/chromium/ozone-frame/uefi 2>&1 | tee temp/chromium/ozone-frame/uefi/qemu.log
+
+      - name: Test native libc++ threads in BIOS and UEFI
+        run: |
+          for fw in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do
+            if [[ -r "$fw" ]]; then export EZOS_OVMF_X64="$fw"; break; fi
+          done
+          test -n "${EZOS_OVMF_X64:-}"
+          mkdir -p temp/chromium/stdlib
+          python3 -u tools/build_libcxx_threads.py --out temp/chromium/stdlib/STDTHRD.ELF --archive temp/chromium/stdlib/libcerulia_cxx_threads.a 2>&1 | tee temp/chromium/stdlib/build.log
+          python3 -u tests/test_libcxx_threads.py --elf temp/chromium/stdlib/STDTHRD.ELF --image os-image.bin --usb-image usb-image.bin --logs temp/chromium/stdlib 2>&1 | tee temp/chromium/stdlib/qemu.log
+
       - name: Upload native port components
         uses: actions/upload-artifact@v4
         with:
           name: chromium-port-components
-          path: temp/chromium/bin/*.ELF
+          path: |
+            temp/chromium/bin/*.ELF
+            temp/chromium/stdlib/libcerulia_cxx_threads.a
+            temp/chromium/stdlib/libcerulia_c.a
           if-no-files-found: error
 
       - name: Preserve Chromium port diagnostics
@@ -278,6 +323,8 @@ jobs:
           path: |
             temp/chromium/**/*.log
             temp/chromium/desktop/*.ppm
+            temp/chromium/desktop-surface/*.ppm
+              temp/chromium/ozone-frame/**/*.ppm
           if-no-files-found: ignore
 
   release:

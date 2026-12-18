@@ -101,7 +101,7 @@ static int secure_boot_state(EFI_SYSTEM_TABLE *st) {
 #define UEFI_MMAP_PHYS     0x5100u
 #define UEFI_MMAP_MAX      (0x6000u - 0x5100u)
 #define PMM_EXT_LOW        0x04000000u
-#define PMM_EXT_HIGH       0x10000000u
+#define PMM_EXT_HIGH       0x40000000u
 
 typedef struct {
   UINT32 fb;

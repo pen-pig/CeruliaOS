@@ -107,6 +107,8 @@ def make_disk(work, cpu, caps, ipc=False, threads=False, elf_tls=False, sync=Fal
         assert len(bad) > 65536
         bad[0] = 0
         files.append(("BADBIG.ELF", bytes(bad)))
+        add("runtime_exec_large.asm", "REUSE.ELF", "-DREUSE_FILE_PAGE")
+        add("runtime_exec_large.asm", "BADOOM.ELF", "-DFAIL_AFTER_CODE")
         add("runtime_exec_large.asm", "NOCHAIN.ELF", "-DNO_FAT_CHAIN")
     elif sync:
         build_c("runtime_sync_probe.cpp", "SYNC.ELF", "-fno-exceptions", "-fno-rtti")
@@ -147,7 +149,10 @@ def run_cpu(cpu, caps, image, log_dir, ipc=False, threads=False, elf_tls=False,
     with tempfile.TemporaryDirectory(prefix="cerulia-fpu-") as tmp:
         disk = make_disk(Path(tmp), cpu, caps, ipc, threads, elf_tls, sync, large_exec, wide_elf, cxx)
         qmp_port, serial_port = alloc_port(2)
-        cmd = [qemu_exe(), "-machine", "pc", "-cpu", cpu, "-m", "128", "-display", "none",
+        # With 68 MiB the admitted pool is just under 10 MiB. A 5 MiB
+        # executable fits once but not as two independent physical copies.
+        ram = "68" if large_exec else "128"
+        cmd = [qemu_exe(), "-machine", "pc", "-cpu", cpu, "-m", ram, "-display", "none",
                "-nic", "none", "-icount", "shift=3,align=off,sleep=off", "-no-reboot",
                "-drive", f"format=raw,index=0,file={image},snapshot=on",
                "-drive", f"format=raw,index=1,file={disk}",
@@ -212,11 +217,16 @@ def run_cpu(cpu, caps, image, log_dir, ipc=False, threads=False, elf_tls=False,
                           f"RO and invalid ELF cleanup ({before[0]}/{before[1]} pages)", flush=True)
                 elif large_exec:
                     before = pmm_usage()
+                    assert before[1] < 10 * 256, before
                     for _ in range(2):
                         bad = exec_guest("BADBIG.ELF")
                         assert "exec: /BADBIG.ELF: bad ELF magic" in bad, bad
                         output = exec_guest("BIGELF.ELF")
                         assert "LARGE EXEC PASS" in output and "exited with code 0" in output, output
+                        output = exec_guest("REUSE.ELF")
+                        assert "LARGE EXEC PASS" in output and "exited with code 0" in output, output
+                        assert "out of physical pages" in exec_guest("BADOOM.ELF")
+                        assert pmm_usage() == before
                     output = exec_guest("NOCHAIN.ELF")
                     assert "LARGE EXEC PASS" in output and "exited with code 0" in output, output
                     after = pmm_usage()
@@ -318,7 +328,7 @@ def run_cpu(cpu, caps, image, log_dir, ipc=False, threads=False, elf_tls=False,
                         (log_dir / f"{cpu}{mode}.serial.log").write_text(serial.snapshot(), encoding="utf-8")
                     serial.close()
     if not (ipc or threads or elf_tls or sync or large_exec or wide_elf or cxx):
-        print(f"PASS {cpu}: capabilities={caps | 0xFFF8}, fresh/slot reuse, fork, PIT preemption"
+        print(f"PASS {cpu}: capabilities={caps | 0x1FFF8}, fresh/slot reuse, fork, PIT preemption"
               + (", slot reuse after fault with dirty XMM" if caps & 2 else ""), flush=True)
 
 

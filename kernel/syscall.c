@@ -6,6 +6,7 @@
 #include "tty.h"
 #include "keyboard.h"
 #include "paging.h"
+#include "pmm.h"
 #include "panic.h"
 #include "task.h"
 #include "fd.h"
@@ -17,6 +18,8 @@
 #include "gdt.h"
 #include "irqflags.h"
 #include "rtc.h"
+#include "gfxwin.h"
+#include "user.h"
 
 /* kernel_entry.asm */
 extern void syscall_entry(void);
@@ -90,7 +93,52 @@ static uint32_t private_word_key(const task_t *owner, uint32_t address) {
 extern uint32_t g_syscall_frame;
 
 /* ---------- 系统调用分发 ---------- */
+static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3);
+
+/* The UP gate serializes validation and page table edits. Calls that sleep
+ * may outlive the check, even after wakeup but before they resume. Keep
+ * the pin through the final copy-out. Unknown calls conservatively pin the
+ * arena; joining and futex waits retain at most one word, often outside it. */
 int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
+    task_t *t = task_current();
+    if (!t || !t->is_user) return dispatch(num, a1, a2, a3);
+    t->pin_low = USERVM_BASE;
+    t->pin_high = USERVM_END;
+    if (num == SYS_THREAD_YIELD) t->pin_low = t->pin_high = 0;
+    if (num == SYS_WAIT_WORD || num == SYS_ATOMIC_WAIT32 || num == SYS_THREAD_JOIN ||
+        num == SYS_WAITPID || num == SYS_READ || num == SYS_WRITE) {
+        uint32_t addr = num == SYS_WAIT_WORD || num == SYS_ATOMIC_WAIT32 ? a1 : a2;
+        uint32_t n = num == SYS_READ || num == SYS_WRITE ? a3 : sizeof(uint32_t);
+        if (addr + n >= addr) {
+            t->pin_low = addr;
+            t->pin_high = addr + n;
+        }
+    }
+    /* No user pointers survive path copy-in except the stat output. Keep
+     * independent VM edits available during slow USB reads. */
+    task_t *reader = 0;
+    if (num == SYS_VM_MAP_FILE_RO || num == SYS_STAT || num == SYS_CREATE_DIR ||
+        num == SYS_CURRENT_DIR || num == SYS_READDIR) {
+        if (num == SYS_VM_MAP_FILE_RO || num == SYS_CREATE_DIR) t->pin_low = t->pin_high = 0;
+        else if (num == SYS_STAT && a2 <= 0xffffffffu - 8u) {
+            t->pin_low = a2; t->pin_high = a2 + 8u;
+        } else if (num == SYS_CURRENT_DIR && a1 + a2 >= a1) {
+            t->pin_low = a1; t->pin_high = a1 + a2;
+        } else if (num == SYS_READDIR && a3 <= MAX_READDIR_ENTRIES &&
+                   a2 <= 0xffffffffu - a3 * sizeof(fs_dir_entry_t)) {
+            t->pin_low = a2; t->pin_high = a2 + a3 * sizeof(fs_dir_entry_t);
+        }
+        reader = t->thread_owner;
+        if (reader && reader->closing) { t->pin_low = t->pin_high = 0; return -1; }
+        if (reader) ++reader->file_reads;
+    }
+    int rc = dispatch(num, a1, a2, a3);
+    if (reader) --reader->file_reads;
+    t->pin_low = t->pin_high = 0;
+    return rc;
+}
+
+static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
 
     g_syscalls++;
     task_t *cur = task_current();
@@ -133,14 +181,17 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
 
     task_t *owner = cur && cur->thread_owner ? cur->thread_owner : cur;
     if (cur && cur->thread_owner) {
-        /* Workers borrow only memory, not mutable fd/socket state. The
-         * sleep/cancel lifetime proof relies on word waits being their only
-         * blocking syscall. Keep the worker allowlist explicit. */
+        /* Workers borrow memory but not mutable kernel fd/socket state.
+         * File reads drain before task_drop_workers cancels waits and joins. */
         switch (num) {
         case SYS_RUNTIME_CAPS: case SYS_TLS_SET: case SYS_WAIT_WORD: case SYS_WAKE_WORD:
         case SYS_ATOMIC_WAIT32: case SYS_ATOMIC_WAKE32: case SYS_MONOTONIC_MS: case SYS_REALTIME_MS:
         case SYS_GETPID: case SYS_GETTID: case SYS_THREAD_EXIT: case SYS_EXIT: case SYS_VM_ALLOC:
         case SYS_VM_RESERVE: case SYS_VM_COMMIT: case SYS_VM_TRIM:
+        case SYS_VM_RELEASE_TAIL: case SYS_VM_EDIT: case SYS_VM_ALIAS: case SYS_VM_MAP_FILE_RO: case SYS_STAT:
+        case SYS_STACK_BOUNDS: case SYS_MEMORY_INFO: case SYS_DNS_SERVERS:
+        case SYS_ACCOUNT_INFO: case SYS_CURRENT_DIR: case SYS_CREATE_DIR: case SYS_READDIR:
+        case SYS_THREAD_CREATE: case SYS_THREAD_JOIN: case SYS_THREAD_STACK_BYTES: case SYS_THREAD_YIELD:
             break;
         default: return -1;
         }
@@ -152,12 +203,87 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
                      RUNTIME_CAP_ELF_TLS | RUNTIME_CAP_ATOMIC_WAIT | RUNTIME_CAP_WIDE_ELF |
                      RUNTIME_CAP_SCATTER_ELF | RUNTIME_CAP_THREADED_VM_ALLOC |
                      RUNTIME_CAP_VM_RESERVATION | RUNTIME_CAP_VM_PAGE_ALLOCATOR |
-                     RUNTIME_CAP_REALTIME_MS);
+                     RUNTIME_CAP_REALTIME_MS | RUNTIME_CAP_VM_FILE_RO |
+                     RUNTIME_CAP_VM_RELEASE_TAIL | RUNTIME_CAP_DESKTOP_SURFACE |
+                     RUNTIME_CAP_STACK_BOUNDS | RUNTIME_CAP_MEMORY_INFO |
+                     RUNTIME_CAP_THREAD_GROUP | RUNTIME_CAP_VM_EDIT | RUNTIME_CAP_VM_ALIAS);
+    case SYS_ACCOUNT_INFO: {
+        if (a2 || a3 || !user_signed_in() ||
+            !user_range_ok(a1, sizeof(runtime_account_t), 1)) return -1;
+        runtime_account_t account = {0};
+        const char *name = user_current_name(), *home = user_home();
+        uint32_t n = us_len(name), h = us_len(home);
+        if (!n || n >= sizeof(account.name) || !h || h >= sizeof(account.home)) return -1;
+        account.uid = user_current_uid();
+        account.gid = user_current_gid();
+        us_copy(account.name, name, n);
+        us_copy(account.home, home, h);
+        us_copy((void *)a1, &account, sizeof(account));
+        return 0;
+    }
+    case SYS_CURRENT_DIR: {
+        if (!a2 || a3) return -1;
+        fs_operation_lock();
+        const char *path = fs_cwd_path();
+        uint32_t n = us_len(path);
+        int rc = -1;
+        if (n >= a2) rc = -2;
+        else if (n && user_range_ok(a1, n + 1u, 1)) {
+            us_copy((void *)a1, path, n + 1u);
+            rc = (int)n;
+        }
+        fs_operation_unlock();
+        return rc;
+    }
+    case SYS_CREATE_DIR: {
+        if (a2 || a3 || !user_signed_in() || a1 > 0xffffffffu - 255u) return -1;
+        char path[256];
+        uint32_t i = 0;
+        for (; i < sizeof(path); ++i) {
+            if (!user_range_ok(a1 + i, 1, 0)) return -1;
+            path[i] = ((const char *)a1)[i];
+            if (!path[i]) break;
+        }
+        if (!i || i == sizeof(path) || path[0] != '/') return -1;
+        fs_operation_lock();
+        uint32_t size;
+        uint8_t dir;
+        int rc = fs_stat(path, &size, &dir) == 0 ? -3 : fs_mkdir(path);
+        fs_operation_unlock();
+        return rc;
+    }
+    case SYS_DNS_SERVERS: {
+        if (!cur || !cur->is_user || a3 || !a2 || a2 > 16u || !user_range_ok(a1, a2 * 4u, 1))
+            return -1;
+        uint32_t count = net_dns_server_count();
+        if (count > a2) count = a2;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t be = net_dns_server_at(i);
+            uint8_t *dst = (uint8_t *)a1 + i * 4u;
+            dst[0] = be >> 24;
+            dst[1] = be >> 16;
+            dst[2] = be >> 8;
+            dst[3] = be;
+        }
+        return (int)count;
+    }
+    case SYS_MEMORY_INFO: {
+        if (!cur || !cur->is_user || a2 || a3 ||
+            !user_range_ok(a1, sizeof(runtime_memory_info_t), 1)) return -1;
+        runtime_memory_info_t info = {pmm_total_pages(), pmm_free_count(), PAGE_SIZE};
+        us_copy((void *)a1, &info, sizeof(info));
+        return 0;
+    }
+    case SYS_THREAD_YIELD:
+        if (a1 || a2 || a3) return -1;
+        task_yield();
+        return 0;
     case SYS_THREAD_CREATE:
         return task_create_thread(a1, a2, a3);
     case SYS_THREAD_JOIN:
-        if (a3 || (a2 && !user_range_ok(a2, sizeof(uint32_t), 1))) return -1;
-        return task_join_thread((int)a1, (uint32_t *)a2);
+        if (a3 > RUNTIME_JOIN_NONBLOCK || (a2 && !user_range_ok(a2, sizeof(uint32_t), 1)))
+            return -1;
+        return task_join_thread((int)a1, (uint32_t *)a2, (int)a3);
     case SYS_THREAD_EXIT:
         if (!cur || !cur->thread_owner) return -1;
         process_exit((int)(a1 & 255u));
@@ -168,12 +294,43 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         if (!owner || !owner->pd_phys) return -1;
         return (int)(RUNTIME_THREAD_MIN_STACK +
                      ((elf_tls_stack_extra(&owner->img.tls) + PAGE_SIZE - 1u) & ~(PAGE_SIZE - 1u)));
+    case SYS_STACK_BOUNDS: {
+        if (!owner || !owner->pd_phys || !cur || !cur->is_user || a2 || a3 ||
+            !user_range_ok(a1, sizeof(runtime_stack_bounds_t), 1)) return -1;
+        runtime_stack_bounds_t bounds;
+        if (cur->thread_owner) {
+            bounds.low = cur->thread_stack;
+            bounds.high = uservm_thread_stack_top(&owner->vm, bounds.low);
+        } else {
+            if (!cur->user_stack_phys || !cur->user_stack_pages ||
+                cur->user_stack_pages >= USER_STACK_TOP / PAGE_SIZE) return -1;
+            bounds.high = USER_STACK_TOP;
+            bounds.low = USER_STACK_TOP - cur->user_stack_pages * PAGE_SIZE;
+        }
+        uint32_t tp;
+        if (elf_tls_stack_layout(&owner->img.tls, bounds.low,
+                                 &bounds.high, &tp) != 0 ||
+            bounds.high <= bounds.low) return -1;
+        memcpy((void *)a1, &bounds, sizeof(bounds));
+        return 0;
+    }
     case SYS_VM_ALLOC:
         if (!owner || !owner->is_user || !owner->pd_phys) return -1;
         /* Add-only, to the shared address space. The UP syscall gate
          * runs with interrupts off and allocation never sleeps. Existing
          * stack/TLS/wait pointers are not remapped or invalidated. */
         return uservm_alloc(&owner->vm, owner->pd_phys, a1, a2);
+    case SYS_VM_MAP_FILE_RO: {
+        char path[256];
+        if (!owner || !owner->is_user || !owner->pd_phys || a1 > 0xffffffffu - (sizeof(path) - 1u))
+            return -1;
+        for (uint32_t i = 0; i < sizeof(path); ++i) {
+            if (!user_range_ok(a1 + i, 1, 0)) return -1;
+            path[i] = ((const char *)a1)[i];
+            if (!path[i]) return i ? uservm_map_file_ro(&owner->vm, owner->pd_phys, path, a2, a3) : -1;
+        }
+        return -1;
+    }
     case SYS_VM_RELEASE:
         if (!cur || !cur->is_user || !cur->pd_phys || task_has_live_threads(cur)) return -1;
         return uservm_release(&cur->vm, cur->pd_phys, a1);
@@ -192,12 +349,44 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
          * worker's stack or futex key. Backed pages still require quiescence. */
         return uservm_trim(&owner->vm, owner->pd_phys, a1, a2, a3,
                            cur != owner || task_has_live_threads(owner));
+    case SYS_VM_RELEASE_TAIL:
+        if (!owner || !owner->is_user || !owner->pd_phys || a3) return -1;
+        return uservm_release_tail(&owner->vm, owner->pd_phys, a1, a2,
+                                   cur != owner || task_has_live_threads(owner));
+    case SYS_VM_ALIAS:
+        if (!owner || !owner->is_user || !owner->pd_phys) return -1;
+        return uservm_alias(&owner->vm, owner->pd_phys, a1, a2, a3);
+    case SYS_VM_EDIT: {
+        if (!owner || !owner->is_user || !owner->pd_phys || !a2 || a1 < USERVM_BASE ||
+            a1 >= USERVM_END || a2 > USERVM_END - a1 || ((a1 | a2) & (PAGE_SIZE - 1u)))
+            return -1;
+        uint32_t count;
+        const task_t *tasks = task_table(&count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const task_t *t = tasks + i;
+            if (t == cur || (t != owner && t->thread_owner != owner) ||
+                t->state == TASK_UNUSED || t->state == TASK_ZOMBIE) continue;
+            if (t->pin_low < t->pin_high && t->pin_low < a1 + a2 && t->pin_high > a1)
+                return -2;
+        }
+        return uservm_edit(&owner->vm, owner->pd_phys, a1, a2, a3);
+    }
     case SYS_VM_SET_ACCESS:
         if (!cur || !cur->is_user || !cur->pd_phys || task_has_live_threads(cur)) return -1;
         return uservm_set_access(&cur->vm, cur->pd_phys, a1, a2, a3);
+    case SYS_DESKTOP_SURFACE:
+        if (!cur || !cur->is_user || !cur->pd_phys) return -1;
+        return gw_native_call(cur->pid, a1, a2, a3);
     case SYS_VM_PROTECT_RANGE:
     case SYS_VM_DECOMMIT:
         if (!cur || !cur->is_user || !cur->pd_phys || task_has_live_threads(cur)) return -1;
+        if (num == SYS_VM_PROTECT_RANGE && a3 == RUNTIME_VM_READ_ONLY) {
+            for (unsigned i = 0; i < cur->img.nseg; ++i) {
+                uint32_t base = cur->img.seg[i].va, span = cur->img.seg[i].pages * PAGE_SIZE;
+                if (a1 >= base && a1-base < span && a2 <= span-(a1-base))
+                    return paging_user_seal_image(cur->pd_phys, a1, a2);
+            }
+        }
         if (num == SYS_VM_PROTECT_RANGE)
             return uservm_protect_range(&cur->vm, cur->pd_phys, a1, a2, a3);
         if (a3) return -1;
@@ -363,7 +552,10 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         }
         if (i >= sizeof(kpath) - 1) return -1;       /* 未遇 NUL：过长 */
         kpath[i] = '\0';
-        return fs_read_dir_path(kpath, (fs_dir_entry_t *)a2, (int)max);
+        fs_operation_lock();
+        int count = fs_read_dir_path(kpath, (fs_dir_entry_t *)a2, (int)max);
+        fs_operation_unlock();
+        return count;
     }
     case SYS_STAT: {
         /* ebx=路径（逐字节拷核内），ecx=用户 user_stat_t*（8 字节：
@@ -383,7 +575,10 @@ int syscall_handler(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         if (!user_range_ok(a2, 8, 1)) return -1;
         uint32_t size = 0;
         uint8_t is_dir = 0;
-        if (fs_stat(kpath, &size, &is_dir) != 0) return -1;
+        fs_operation_lock();
+        int status = fs_stat(kpath, &size, &is_dir);
+        fs_operation_unlock();
+        if (status != 0) return -1;
         uint8_t *out = (uint8_t *)a2;
         out[0] = (uint8_t)(size & 0xFF);
         out[1] = (uint8_t)((size >> 8) & 0xFF);

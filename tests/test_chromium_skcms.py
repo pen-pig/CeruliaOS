@@ -42,7 +42,8 @@ def gamma2_icc():
     hdr[36:40] = b"acsp"
     hdr[68:80] = xyz(.9642, 1, .8249)[8:]
     struct.pack_into(">I", hdr, 128, len(tags))
-    table, data = bytearray(), bytearray()
+    # The conversion must consult real tags beyond the 64 KiB fd limit.
+    table, data = bytearray(), bytearray(65536)
     for tag, val in tags.items():
         table += struct.pack(">4sII", tag, len(hdr) + 12 * len(tags) + len(data), len(val))
         data += val

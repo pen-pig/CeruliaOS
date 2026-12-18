@@ -6,6 +6,7 @@
 void shell_run(void);
 int shell_exec_line(const char *line);  /* desktop terminal command */
 int shell_launch_background(const char *name, const char *path, const char *args);
+int shell_launch_background_slot(const char *name, const char *path, const char *args, int *pid);
 void shell_reap_background(void);
 void shell_forget_session(void);       /* clear command state without drawing */
 void system_reboot(void);        // 同步存储后走 ACPI；旧机器可回退到 8042

@@ -1,0 +1,12 @@
+diff --git a/src/common/platform.h b/src/common/platform.h
+--- a/src/common/platform.h
++++ b/src/common/platform.h
+@@ -11,6 +11,8 @@
+ 
+ #if defined(_WIN32)
+ #    define ANGLE_PLATFORM_WINDOWS 1
++#elif defined(__cerulia__)
++#    define ANGLE_PLATFORM_POSIX 1
+ #elif defined(__Fuchsia__)
+ #    define ANGLE_PLATFORM_FUCHSIA 1
+ #    define ANGLE_PLATFORM_POSIX 1

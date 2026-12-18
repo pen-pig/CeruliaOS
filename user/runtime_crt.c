@@ -141,7 +141,15 @@ void _Exit(int code) {
     __builtin_trap();
 }
 
-void abort(void) { _Exit(134); }
+void abort(void) {
+    /* Works during static initialization, before stdio and the heap. The
+     * address is in this executable and can be resolved from its own ELF. */
+    uintptr_t ip = (uintptr_t)__builtin_return_address(0);
+    char msg[] = "abort at 0x00000000\n";
+    for (int i = 0; i < 8; ++i, ip >>= 4) msg[18-i] = "0123456789abcdef"[ip & 15u];
+    (void)cerulia_call3(1u, 2, (uintptr_t)msg, sizeof(msg)-1);
+    _Exit(134);
+}
 void __cxa_pure_virtual(void) { abort(); }
 void __cxa_deleted_virtual(void) { abort(); }
 
@@ -156,7 +164,21 @@ void exit(int code) {
     _Exit(code);
 }
 
+/* A static program has just one executable/module path. Snapshot it before
+ * constructors or command-line processing can rewrite argv. */
+static char program_path[256];
+const char *cerulia_executable_path(void) {
+    return program_path[0] ? program_path : 0;
+}
+
 __attribute__((noreturn)) void cerulia_crt_start(int argc, char **argv) {
+    if (argc > 0 && argv && argv[0] && argv[0][0] == '/') {
+        size_t n = 0;
+        while (n < sizeof(program_path) && argv[0][n]) ++n;
+        if (n < sizeof(program_path)) {
+            for (size_t i = 0; i < n; ++i) program_path[i] = argv[0][i];
+        }
+    }
     for (hook_t *p = __preinit_array_start; p != __preinit_array_end; ++p) (*p)();
     for (hook_t *p = __init_array_start; p != __init_array_end; ++p) (*p)();
     exit(main(argc, argv, environ));

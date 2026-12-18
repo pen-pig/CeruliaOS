@@ -14,6 +14,15 @@ _Static_assert(sizeof(block_t) == UNIT && sizeof(uintptr_t) == 4, "i386 heap lay
 static cerulia_mutex_t heap_lock = CERULIA_MUTEX_INIT;
 static block_t *free_blocks;
 static size_t next_chunk = FIRST_CHUNK;
+static size_t held_bytes, live_bytes;
+
+/* Chromium's tracing allocator snapshot. Do not allocate while sampling. */
+void cerulia_heap_usage(size_t *held, size_t *live) {
+    if (cerulia_mutex_lock(&heap_lock) != 0) abort();
+    *held = held_bytes;
+    *live = live_bytes;
+    if (cerulia_mutex_unlock(&heap_lock) != 0) abort();
+}
 
 /* Caller holds heap_lock. Blocks are sorted by user address. The runtime
  * keeps its VM regions until exit, so adjacent regions can be coalesced. */
@@ -68,6 +77,7 @@ static void *take_block(size_t size, size_t alignment) {
             *link = next;
         }
         *(block_t *)header = (block_t){rest - header, 0, ALLOCATED};
+        live_bytes += rest - payload;
         return (void *)payload;
     }
     return 0;
@@ -83,6 +93,7 @@ static int grow(size_t required) {
     if (addr <= 0) return -1;
     block_t *block = (block_t *)(uintptr_t)addr;
     block->span = chunk;
+    held_bytes += chunk;
     insert_free(block);
     if (next_chunk < CHUNK_TARGET && chunk >= next_chunk) next_chunk *= 2;
     return 0;
@@ -118,11 +129,28 @@ void *aligned_alloc(size_t alignment, size_t size) {
     return allocate(size, alignment);
 }
 
+int posix_memalign(void **result, size_t alignment, size_t size) {
+    /* musl i386 errno ABI: POSIX returns the error, does not change *result. */
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1u))) return 22;
+    void *ptr = allocate(size, alignment);
+    if (!ptr) return 12;
+    *result = ptr;
+    return 0;
+}
+
+size_t malloc_usable_size(void *ptr) {
+    if (!ptr) return 0;
+    const block_t *block = (const block_t *)ptr - 1;
+    if (block->tag != ALLOCATED) abort();
+    return block->span - sizeof(block_t);
+}
+
 void free(void *ptr) {
     if (!ptr) return;
     block_t *block = (block_t *)ptr - 1;
     if (cerulia_mutex_lock(&heap_lock) != 0) abort();
     if (block->tag != ALLOCATED) abort();
+    live_bytes -= block->span - sizeof(block_t);
     insert_free(block);
     if (cerulia_mutex_unlock(&heap_lock) != 0) abort();
 }
@@ -141,9 +169,7 @@ void *realloc(void *ptr, size_t size) {
         free(ptr);
         return 0;
     }
-    const block_t *block = (const block_t *)ptr - 1;
-    if (block->tag != ALLOCATED) abort();
-    size_t available = block->span - sizeof(block_t);
+    size_t available = malloc_usable_size(ptr);
     if (available >= size) return ptr;
     void *result = malloc(size);
     if (result) {

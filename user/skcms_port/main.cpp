@@ -2,6 +2,7 @@
  * Takes raw RGBA8 (row major, straight alpha; alpha is discarded in PPM).
  * The guest performs all parsing, color conversion and file output. */
 #include "runtime_crt.h"
+#include "runtime_filemap.h"
 #include <skcms.h>
 
 namespace {
@@ -77,6 +78,22 @@ bool read_file(const char *path, Bytes &file, unsigned expected = 0) {
     }
     return cerulia_call3(sys_close, fd, 0, 0) == 0 && ok;
 }
+
+struct ProfileBytes {
+    const void *mapping = nullptr;
+    Bytes fallback;
+    ~ProfileBytes() { if (mapping) cerulia_file_unmap(mapping); }
+
+    bool parse(const char *path, unsigned caps, skcms_ICCProfile *out) {
+        uint32_t size;
+        if (caps & RUNTIME_CAP_VM_FILE_RO) {
+            mapping = cerulia_file_map_whole_ro(path, &size);
+            if (mapping) return skcms_Parse(mapping, size, out);
+        }
+        // Legacy kernel or a filesystem without a range reader.
+        return read_file(path, fallback) && skcms_Parse(fallback.data, fallback.size, out);
+    }
+};
 }  // namespace
 
 extern "C" int main(int argc, char **argv, char **) {
@@ -89,13 +106,14 @@ extern "C" int main(int argc, char **argv, char **) {
     if (caps < 0 || !(static_cast<unsigned>(caps) & RUNTIME_CAP_X87))
         return fail(2, "SKCMS: x87 unavailable\n");
     const uint32_t pixels = w * h;
-    Bytes rgba, icc, ppm;
+    Bytes rgba, ppm;
+    ProfileBytes icc;
     skcms_ICCProfile input = *skcms_sRGB_profile();
     if (is(argv[5], "linear")) {
         skcms_SetTransferFunction(&input, skcms_Identity_TransferFunction());
     } else if (!is(argv[5], "srgb")) {
         // Keep the ICC bytes alive: a parsed profile can reference table data.
-        if (!read_file(argv[5], icc) || !skcms_Parse(icc.data, icc.size, &input) ||
+        if (!icc.parse(argv[5], static_cast<unsigned>(caps), &input) ||
             input.data_color_space != skcms_Signature_RGB)
             return fail(3, "SKCMS: unsupported or invalid RGB ICC profile\n");
     }

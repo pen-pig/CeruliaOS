@@ -235,22 +235,45 @@ def exfat_files():
     ]
 
 
-def gen_exfat(path, *, contiguous=(), valid_lengths=None, bps=512):
+def gen_exfat(path, *, contiguous=(), valid_lengths=None, bps=512,
+              files=None, disk_size=EXFAT_DISK_SIZE):
     if bps not in (512, 4096):
         raise ValueError("test exFAT sector size must be 512 or 4096")
-    files = exfat_files()
+    if disk_size < EXFAT_DISK_SIZE or disk_size % bps:
+        raise ValueError("exFAT image requires at least 16 MiB, aligned to the sector size")
+    files = exfat_files() if files is None else files
     valid_lengths = valid_lengths or {}
-    volume_length = EXFAT_DISK_SIZE // bps - PART_START
+    volume_length = disk_size // bps - PART_START
 
     def sectors(n):
         return (n + bps - 1) // bps
 
-    entries = 128 + sum(len(make_exfat_entry_set(name, 0, len(data))) for name, data in files)
-    root_clusters = max(2, sectors(entries + 32))  # include the end-of-directory entry
-    file_clusters = sum(max(1, sectors(len(data))) for _name, data in files)
+    # Plan real subdirectories before assigning clusters. Keep root-only
+    # images in their original order and preserve the default disk layout.
+    entries = {"": 128}
+    seen = set()
+    for name, _ in files:
+        parent = ""
+        parts = name.split("/")
+        for i, part in enumerate(parts):
+            if not part or part in (".", "..") or "\\" in part or "\0" in part:
+                raise ValueError(f"invalid relative exFAT path: {name!r}")
+            full = f"{parent}/{part}" if parent else part
+            directory = i < len(parts) - 1
+            if not (directory and full in entries):
+                if full.casefold() in seen:
+                    raise ValueError(f"duplicate or ambiguous exFAT path: {full}")
+                seen.add(full.casefold())
+                entries[parent] += len(make_exfat_entry_set(part, 0, 0))
+                if directory:
+                    entries[full] = 0
+            parent = full
+    root_clusters = max(2, sectors(entries[""] + 32))
+    subdirs = {name: sectors(n + 32) for name, n in entries.items() if name}
+    file_clusters = sum(max(1, sectors(len(data))) for _name, data in files) + sum(subdirs.values())
     fat_length = EXFAT_FAT_LENGTH
     cluster_count = EXFAT_CLUSTER_COUNT
-    if root_clusters + 2 + file_clusters > cluster_count:
+    if disk_size != EXFAT_DISK_SIZE or root_clusters + 2 + file_clusters > cluster_count:
         # Preserve the small default image byte-for-byte. Larger fixture
         # lists use the partition's full physical capacity, not a 512-byte FAT.
         fat_length = sectors((volume_length - EXFAT_FAT_OFFSET + 2) * 4)
@@ -263,7 +286,7 @@ def gen_exfat(path, *, contiguous=(), valid_lengths=None, bps=512):
     if upcase_cluster + file_clusters > cluster_count + 1:
         raise SystemExit("input files do not fit the exFAT partition")
 
-    img = bytearray(EXFAT_DISK_SIZE)
+    img = bytearray(disk_size)
     vbr = make_exfat_vbr(fat_length, heap_offset, cluster_count, bps=bps,
                          volume_length=volume_length)
     img[0:512] = make_mbr(0x07, volume_length)
@@ -288,6 +311,10 @@ def gen_exfat(path, *, contiguous=(), valid_lengths=None, bps=512):
     # 根目录、分配位图、大写表、文件顺序分配簇（1 扇区/簇）。
     layout = []                       # (name, first_cluster, data)
     c = upcase_cluster + 1
+    directories = {}
+    for name, count in subdirs.items():
+        directories[name] = (c, bytearray(count * bps))
+        c += count
     for name, data in files:
         layout.append((name, c, data))
         c += max(1, sectors(len(data)))
@@ -304,6 +331,8 @@ def gen_exfat(path, *, contiguous=(), valid_lengths=None, bps=512):
     chain(EXFAT_ROOT_DIR_CLUSTER, root_clusters)
     chain(bitmap_cluster, bitmap_clusters)
     chain(upcase_cluster, 1)
+    for name, (fc, _) in directories.items():
+        chain(fc, subdirs[name])
     for name, fc, data in layout:
         if name not in contiguous:
             chain(fc, max(1, sectors(len(data))))
@@ -344,14 +373,25 @@ def gen_exfat(path, *, contiguous=(), valid_lengths=None, bps=512):
             continue
         vchk = (uint16_ror1(vchk) + root[i]) & 0xFFFF
     struct.pack_into('<H', root, 2, vchk)
-    off = 128
+    offsets = {"": 128, **dict.fromkeys(directories, 0)}
+
+    def add_entry(name, fc, size, **kwargs):
+        parent, _, leaf = name.rpartition("/")
+        dest = directories[parent][1] if parent else root
+        es = make_exfat_entry_set(leaf, fc, size, **kwargs)
+        off = offsets[parent]
+        if off + len(es) + 32 > len(dest):
+            raise ValueError(f"directory overflow: {name}")
+        dest[off:off + len(es)] = es
+        offsets[parent] += len(es)
+
+    for name, (fc, buf) in directories.items():
+        add_entry(name, fc, len(buf), is_dir=True)
     for name, fc, data in layout:
-        es = make_exfat_entry_set(name, fc, len(data), contiguous=name in contiguous,
-                                  valid_length=valid_lengths.get(name))
-        if off + len(es) > len(root):
-            raise SystemExit("root directory overflow: cannot fit '%s'" % name)
-        root[off:off + len(es)] = es
-        off += len(es)
+        add_entry(name, fc, len(data), contiguous=name in contiguous,
+                  valid_length=valid_lengths.get(name))
+    for fc, buf in directories.values():
+        write_clusters(fc, buf)
     write_clusters(EXFAT_ROOT_DIR_CLUSTER, root)
 
     # 位图: 簇 2..used_max 已用（bit0 对应簇 2）

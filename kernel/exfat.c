@@ -1478,7 +1478,8 @@ uint32_t exfat_get_file_clusters(const char *name) {
     return n;
 }
 
-int exfat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx) {
+int exfat_read_range_into(const char *name, uint32_t offset, uint32_t max_size,
+                          file_sink_fn sink, void *ctx) {
     if (!exfat_ready || !sink) return -1;
 
     uint32_t dir = 0;
@@ -1490,7 +1491,8 @@ int exfat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink,
     if (entry[1] & EXFAT_ATTR_DIRECTORY) return -1;
     uint32_t file_start_cluster = *((uint32_t*)(entry + EXFAT_MERGED_CLUSTER_OFF));
     uint32_t file_size = *((uint32_t*)(entry + EXFAT_MERGED_SIZE_OFF));
-    if (file_size == 0) return 0;
+    if (offset >= file_size || !max_size) return 0;
+    if (max_size > file_size - offset) max_size = file_size - offset;
     if (!exfat_cluster_valid(file_start_cluster)) return -1;
 
     static uint8_t cluster_data[512 * 16] XF_HIBUF;
@@ -1504,23 +1506,35 @@ int exfat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink,
         return -1;
     uint32_t bytes_read = 0;
     uint32_t current_cluster = file_start_cluster;
-    while (bytes_read < file_size && bytes_read < max_size) {
+    uint32_t jump = offset / cluster_size, skip = offset % cluster_size;
+    if (no_chain) current_cluster += jump;
+    else for (uint32_t i = 0; i < jump; ++i) {
         if (!exfat_cluster_valid(current_cluster)) return -1;
-        uint32_t to_copy = file_size - bytes_read;
-        if (to_copy > cluster_size) to_copy = cluster_size;
+        current_cluster = exfat_read_fat_entry(current_cluster);
+    }
+    while (bytes_read < max_size) {
+        if (!exfat_cluster_valid(current_cluster)) return -1;
+        uint32_t to_copy = cluster_size - skip;
         if (to_copy > max_size - bytes_read) to_copy = max_size - bytes_read;
-        uint32_t initialized = valid_size > bytes_read ? valid_size - bytes_read : 0;
+        uint32_t pos = offset + bytes_read;
+        uint32_t initialized = valid_size > pos ? valid_size - pos : 0;
         if (initialized > to_copy) initialized = to_copy;
         if (initialized && exfat_read_cluster(current_cluster, cluster_data) != 0) return -1;
         /* On-disk bytes after ValidDataLength are not part of the stream. */
-        if (initialized < to_copy) memset(cluster_data + initialized, 0, to_copy - initialized);
-        if (sink(ctx, bytes_read, cluster_data, to_copy) != 0) return -1;
+        if (initialized < to_copy)
+            memset(cluster_data + skip + initialized, 0, to_copy - initialized);
+        if (sink(ctx, bytes_read, cluster_data + skip, to_copy) != 0) return -1;
         bytes_read += to_copy;
-        if (bytes_read >= file_size || bytes_read >= max_size) break;
+        skip = 0;
+        if (bytes_read >= max_size) break;
         current_cluster = no_chain ? current_cluster + 1u : exfat_read_fat_entry(current_cluster);
         if (current_cluster >= 0xFFFFFFF8) break;  // 链结束或坏簇
     }
     return (int)bytes_read;
+}
+
+int exfat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx) {
+    return exfat_read_range_into(name, 0, max_size, sink, ctx);
 }
 
 static int exfat_linear_sink(void *ctx, uint32_t off, const uint8_t *data, uint32_t size) {

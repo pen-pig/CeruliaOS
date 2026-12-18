@@ -327,13 +327,17 @@ void shell_reap_background(void) {
     }
 }
 
-int shell_launch_background(const char *name, const char *path, const char *args) {
+int shell_launch_background_slot(const char *name, const char *path, const char *args, int *pid) {
     if (shell_bg_count_live() >= 7) return -6;
-    int pid;
-    int rc = exec_file_bg(path, args, &pid);
+    int rc = exec_file_bg(path, args, pid);
     if (rc < 0) return rc;
-    shell_bg_register(name, pid);
-    return pid;
+    shell_bg_register(name, *pid);
+    return *pid;
+}
+
+int shell_launch_background(const char *name, const char *path, const char *args) {
+    int pid;
+    return shell_launch_background_slot(name, path, args, &pid);
 }
 
 /* `jobs` 内置命令：列出后台任务 */

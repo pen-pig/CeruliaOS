@@ -46,6 +46,7 @@
 #define GW_F_MOVABLE   0x01   /* 标题栏可拖动 */
 #define GW_F_NO_CLOSE  0x02   /* 无关闭按钮 */
 #define GW_F_NO_MIN    0x04   /* 无最小化按钮 */
+#define GW_F_FIXED_SIZE 0x08 /* no resizing or maximizing */
 
 typedef struct gw_window gw_window_t;
 
@@ -113,6 +114,7 @@ void gw_scrollbar(int x, int y, int h, int thumb_y, int thumb_h, uint8_t color);
 void gw_demo(void);
 void gw_start(void);
 void gw_forget_session(void);         /* clear desktop buffers after account changes */
+int gw_native_call(uint32_t pid, uint32_t op, uint32_t a, uint32_t b);
 int  gw_launch_gui_game(int idx); /* shell command GUI entry: 0=menu, 1..7=run */           /* 初始化图形模式并进入窗口 GUI （shell wins 命令调用） */
 
 /* Win10 桌面层 */

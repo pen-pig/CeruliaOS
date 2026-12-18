@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/time.h>
 #include <stdint.h>
+#ifndef CERULIA_FORMAT_ONLY
 extern void _exit(int) __attribute__((noreturn));
 _Noreturn void abort(void){_exit(125);}
 int abs(int a){return a<0?-a:a;}
@@ -65,6 +66,8 @@ char *strstr(const char *s,const char *key){
 char *strcpy(char *d,const char *s){return memcpy(d,s,strlen(s)+1);}
 char *strdup(const char *s){size_t n=strlen(s)+1;char *p=web_alloc(n);return p?memcpy(p,s,n):0;}
 
+#endif
+#include <stdarg.h>
 static void emit(char *out,size_t cap,size_t *n,char c){
     if(*n<cap&&cap-*n>1)out[*n]=c;
     if(*n<0x7fffffffu)(*n)++;

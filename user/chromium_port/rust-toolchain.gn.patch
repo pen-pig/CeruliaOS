@@ -1,0 +1,308 @@
+diff --git a/lib/rustlib/src/rust/library/std/build.rs b/lib/rustlib/src/rust/library/std/build.rs
+--- a/lib/rustlib/src/rust/library/std/build.rs
++++ b/lib/rustlib/src/rust/library/std/build.rs
+@@ -17,7 +17,8 @@
+     println!("cargo::rustc-check-cfg=cfg(no_global_oom_handling)");
+ 
+     println!("cargo:rustc-check-cfg=cfg(restricted_std)");
+-    if target_os == "linux"
++    if target_os == "cerulia"
++        || target_os == "linux"
+         || target_os == "android"
+         || target_os == "netbsd"
+         || target_os == "dragonfly"
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/alloc/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/alloc/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/alloc/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/alloc/mod.rs
+@@ -64,6 +64,39 @@
+ }
+ 
+ cfg_select! {
++    target_os = "cerulia" => {
++        mod imp {
++            use super::{Layout, MIN_ALIGN, ptr, realloc_fallback};
++            unsafe extern "C" {
++                fn malloc(size: usize) -> *mut u8;
++                fn free(p: *mut u8);
++                fn posix_memalign(out: *mut *mut u8, alignment: usize, size: usize) -> i32;
++                #[link_name = "realloc"]
++                fn resize(p: *mut u8, size: usize) -> *mut u8;
++            }
++
++            pub unsafe fn alloc(layout: Layout) -> *mut u8 {
++                if layout.align() <= MIN_ALIGN {
++                    return unsafe { malloc(layout.size()) };
++                }
++                let mut p = ptr::null_mut();
++                let rc = unsafe { posix_memalign(&mut p, layout.align(), layout.size()) };
++                if rc == 0 { p } else { ptr::null_mut() }
++            }
++
++            pub unsafe fn dealloc(p: *mut u8, _: Layout) {
++                unsafe { free(p) };
++            }
++
++            pub unsafe fn realloc(p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++                if layout.align() <= MIN_ALIGN {
++                    unsafe { resize(p, size) }
++                } else {
++                    unsafe { realloc_fallback(p, layout, size) }
++                }
++            }
++        }
++    }
+     any(target_family = "unix", target_os = "wasi", target_os = "teeos", target_os = "trusty") => {
+         mod unix;
+         use unix as imp;
+@@ -113,7 +146,7 @@
+ pub use imp::{alloc, dealloc, realloc};
+ 
+ cfg_select! {
+-    any(target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
++    any(target_os = "cerulia", target_os = "hermit", target_os = "solid_asp3", target_os = "uefi", target_os = "zkvm") => {
+         #[inline]
+         pub unsafe fn alloc_zeroed(layout: Layout) -> *mut u8 {
+             let ptr = unsafe { alloc(layout) };
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/io/error/mod.rs
+@@ -1,4 +1,39 @@
+ cfg_select! {
++    target_os = "cerulia" => {
++        use crate::{fmt, io::ErrorKind};
++
++        pub fn errno() -> i32 {
++            unsafe extern "C" {
++                fn __errno_location() -> *mut i32;
++            }
++            unsafe { *__errno_location() }
++        }
++
++        pub fn is_interrupted(code: i32) -> bool { code == 4 }
++
++        pub fn decode_error_kind(code: i32) -> ErrorKind {
++            match code {
++                1 | 13 => ErrorKind::PermissionDenied,
++                2 => ErrorKind::NotFound,
++                4 => ErrorKind::Interrupted,
++                11 => ErrorKind::WouldBlock,
++                12 => ErrorKind::OutOfMemory,
++                17 => ErrorKind::AlreadyExists,
++                20 => ErrorKind::NotADirectory,
++                21 => ErrorKind::IsADirectory,
++                22 => ErrorKind::InvalidInput,
++                28 => ErrorKind::StorageFull,
++                32 => ErrorKind::BrokenPipe,
++                38 | 95 => ErrorKind::Unsupported,
++                110 => ErrorKind::TimedOut,
++                _ => ErrorKind::Uncategorized,
++            }
++        }
++
++        pub fn format_error(code: i32, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++            write!(f, "{} (Cerulia errno {code})", decode_error_kind(code))
++        }
++    }
+     target_os = "hermit" => {
+         mod hermit;
+         pub use hermit::*;
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/random/mod.rs
+@@ -1,4 +1,22 @@
+ cfg_select! {
++    target_os = "cerulia" => {
++        pub fn fill_bytes(bytes: &mut [u8]) {
++            use core::arch::x86::{__cpuid, _rdrand32_step};
++            if bytes.is_empty() { return; }
++            // Fail closed until a kernel entropy device is available on
++            // older machines. Never seed the browser with tick counts.
++            if __cpuid(1).ecx & (1 << 30) == 0 {
++                rtabort!("Cerulia requires hardware entropy");
++            }
++            for part in bytes.chunks_mut(4) {
++                let mut value = 0;
++                if !(0..10).any(|_| unsafe { _rdrand32_step(&mut value) } == 1) {
++                    rtabort!("RDRAND unavailable");
++                }
++                part.copy_from_slice(&value.to_ne_bytes()[..part.len()]);
++            }
++        }
++    }
+     // Tier 1
+     any(target_os = "linux", target_os = "android") => {
+         mod linux;
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/sync/condvar/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "cerulia",
+         target_os = "linux",
+         target_os = "android",
+         target_os = "freebsd",
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/sync/futex/mod.rs
+@@ -1,4 +1,43 @@
+ cfg_select! {
++    target_os = "cerulia" => {
++        use crate::sync::atomic::Atomic;
++        use crate::time::Duration;
++
++        pub type Primitive = u32;
++        pub type SmallPrimitive = u32;
++        pub type Futex = Atomic<u32>;
++        pub type SmallFutex = Atomic<u32>;
++
++        unsafe extern "C" {
++            fn cerulia_std_wait32(word: *mut u32, expected: u32, ms: u32) -> i32;
++            fn cerulia_std_wake32(word: *mut u32, count: u32) -> i32;
++        }
++
++        pub fn futex_wait(word: &Futex, expected: u32, timeout: Option<Duration>) -> bool {
++            // The kernel reserves zero for an unbounded wait. Round finite
++            // waits up and split durations outside its signed tick range.
++            let mut left = match timeout {
++                None => return unsafe { cerulia_std_wait32(word.as_ptr(), expected, 0) != 2 },
++                Some(d) => d.as_nanos().div_ceil(1_000_000),
++            };
++            while left != 0 {
++                let ms = left.min(i32::MAX as u128) as u32;
++                if unsafe { cerulia_std_wait32(word.as_ptr(), expected, ms) } != 2 {
++                    return true;
++                }
++                left -= ms as u128;
++            }
++            false
++        }
++
++        pub fn futex_wake(word: &Futex) -> bool {
++            unsafe { cerulia_std_wake32(word.as_ptr(), 1) > 0 }
++        }
++
++        pub fn futex_wake_all(word: &Futex) {
++            unsafe { cerulia_std_wake32(word.as_ptr(), u32::MAX); }
++        }
++    }
+     any(
+         target_os = "linux",
+         target_os = "android",
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/sync/mutex/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "cerulia",
+         target_os = "linux",
+         target_os = "android",
+         target_os = "freebsd",
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/sync/once/mod.rs
+@@ -10,6 +10,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "cerulia",
+         target_os = "linux",
+         target_os = "android",
+         all(target_family = "wasm", target_feature = "atomics"),
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/sync/rwlock/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "cerulia",
+         target_os = "linux",
+         target_os = "android",
+         target_os = "freebsd",
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/sync/thread_parking/mod.rs
+@@ -1,6 +1,7 @@
+ cfg_select! {
+     any(
+         all(target_os = "windows", not(target_vendor = "win7")),
++        target_os = "cerulia",
+         target_os = "linux",
+         target_os = "android",
+         all(target_family = "wasm", target_feature = "atomics"),
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs b/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/thread_local/mod.rs
+@@ -97,6 +97,36 @@
+ /// sets up the current thread to ensure that these functions are called at the right times.
+ pub(crate) mod guard {
+     cfg_select! {
++        target_os = "cerulia" => {
++            pub(crate) fn enable() {
++                use crate::{cell::Cell, ptr};
++                #[thread_local]
++                static REGISTERED: Cell<bool> = Cell::new(false);
++
++                unsafe extern "C" {
++                    fn __cxa_thread_atexit_impl(
++                        callback: unsafe extern "C" fn(*mut u8),
++                        arg: *mut u8,
++                        dso: *mut u8,
++                    ) -> i32;
++                }
++                unsafe extern "C" fn finish(_: *mut u8) {
++                    unsafe { super::destructors::run() };
++                    crate::rt::thread_cleanup();
++                }
++
++                // All Cerulia modules are static; the CRT drains this list
++                // before releasing a worker's ELF TLS region.
++                if !REGISTERED.replace(true) {
++                    let rc = unsafe {
++                        __cxa_thread_atexit_impl(finish, ptr::null_mut(), ptr::null_mut())
++                    };
++                    if rc != 0 {
++                        rtabort!("Cerulia TLS registration failed");
++                    }
++                }
++            }
++        }
+         all(target_thread_local, target_vendor = "apple") => {
+             mod apple;
+             pub(crate) use apple::enable;
+diff --git a/lib/rustlib/src/rust/library/std/src/sys/time/unsupported.rs b/lib/rustlib/src/rust/library/std/src/sys/time/unsupported.rs
+--- a/lib/rustlib/src/rust/library/std/src/sys/time/unsupported.rs
++++ b/lib/rustlib/src/rust/library/std/src/sys/time/unsupported.rs
+@@ -10,6 +10,9 @@
+ 
+ impl Instant {
+     pub fn now() -> Instant {
++        #[cfg(target_os = "cerulia")]
++        return Self(Duration::from_millis(unsafe { cerulia_std_clock_ms(0) }));
++        #[cfg(not(target_os = "cerulia"))]
+         panic!("time not implemented on this platform")
+     }
+ 
+@@ -32,6 +35,9 @@
+     pub const MIN: SystemTime = SystemTime(Duration::ZERO);
+ 
+     pub fn now() -> SystemTime {
++        #[cfg(target_os = "cerulia")]
++        return Self(Duration::from_millis(unsafe { cerulia_std_clock_ms(1) }));
++        #[cfg(not(target_os = "cerulia"))]
+         panic!("time not implemented on this platform")
+     }
+ 
+@@ -47,3 +53,8 @@
+         Some(SystemTime(self.0.checked_sub(*other)?))
+     }
+ }
++
++#[cfg(target_os = "cerulia")]
++unsafe extern "C" {
++    fn cerulia_std_clock_ms(wall: i32) -> u64;
++}

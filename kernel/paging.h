@@ -109,6 +109,7 @@ int paging_query_pd(uint32_t pd, uint32_t virt, uint32_t *out_phys, uint32_t *ou
 uint32_t paging_user_create(void);
 void paging_user_destroy(uint32_t pd);
 int paging_user_map(uint32_t pd, uint32_t virt, uint32_t phys, uint32_t flags);
+int paging_user_seal_image(uint32_t pd, uint32_t virt, uint32_t bytes);
 
 /* 统计：已映射页数 / 已用页表数 / 页目录物理地址 */
 uint32_t paging_mapped_pages(void);

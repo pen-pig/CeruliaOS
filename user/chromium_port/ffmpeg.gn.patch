@@ -1,0 +1,40 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index d4a3c8f..048b758 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -381,7 +381,10 @@ target(link_target_type, "ffmpeg_internal") {
+       "-L",
+       rebase_path(target_gen_dir, root_build_dir),
+     ]
+-    if (!is_android && !is_fuchsia) {
++    if (is_cerulia) {
++      # Math and clocks are in the guest CRT; use the in-tree zlib.
++      deps += [ "//third_party/zlib" ]
++    } else if (!is_android && !is_fuchsia) {
+       # OS=android requires that both -lz and -lm occur after
+       # -lc++_shared on the link command line. Android link rules
+       # already include -lm, and we get -lz as a transitive dependency
+diff --git a/ffmpeg_options.gni b/ffmpeg_options.gni
+--- a/ffmpeg_options.gni
++++ b/ffmpeg_options.gni
+@@ -63,7 +63,7 @@
+ os_config = current_os
+ if ((is_linux || is_chromeos) && is_msan) {
+   os_config = "linux-noasm"
+-} else if (is_chromeos || is_fuchsia) {
++} else if (is_chromeos || is_fuchsia || current_os == "cerulia") {
+   os_config = "linux"
+ } else if (is_win && !is_clang) {
+   os_config = "win-msvc"
+diff --git a/ffmpeg_generated.gni b/ffmpeg_generated.gni
+--- a/ffmpeg_generated.gni
++++ b/ffmpeg_generated.gni
+@@ -16,7 +16,7 @@
+ ffmpeg_c_deps = []
+ ffmpeg_asm_deps = []
+ 
+-use_linux_config = is_linux || is_chromeos || is_fuchsia
++use_linux_config = is_linux || is_chromeos || is_fuchsia || current_os == "cerulia"
+ 
+ ffmpeg_asm_deps += [
+   "libavcodec/x86/sbrdsp.asm",

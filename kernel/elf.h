@@ -67,7 +67,11 @@ int elf_validate(const elf_input_t *input, const char **why);
 /* Load into an inactive new process directory, with no active CR3 switch.
  * Caller destroys pd on error; all ELF data frames are already freed. */
 int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char **why);
-int elf_clone(const elf_image_t *src, uint32_t pd, elf_image_t *dst);
+/* Destructive load from a private disk snapshot. Caller must release the
+ * remaining snapshot after the call and must not read or reuse it. */
+int elf_load_staged(pmm_frames_t *frames, uint32_t size, uint32_t pd, elf_image_t *img,
+                    const char **why);
+int elf_clone(const elf_image_t *src, uint32_t parent_pd, uint32_t pd, elf_image_t *dst);
 
 /* Release ELF physical frames after the mappings are no longer active. */
 void elf_release(elf_image_t *img);

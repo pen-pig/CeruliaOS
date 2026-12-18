@@ -33,8 +33,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     bios = ["Memory: BIOS E820 handoff applied"]
     check("BIOS 64 MiB", ["-machine", "pc", "-m", "64"], bios, 4096, 6144, args.image)
-    check("BIOS 384 MiB capped", ["-machine", "pc", "-m", "384"], bios,
-          160 * 1024, 198 * 1024, args.image)
+    check("BIOS 384 MiB", ["-machine", "pc", "-m", "384"], bios,
+          310 * 1024, 326 * 1024, args.image)
+    check("BIOS 1 GiB", ["-machine", "pc", "-m", "1024"], bios,
+          940 * 1024, 966 * 1024, args.image)
     if args.legacy_bios_image:
         check("legacy stage2 128 MiB", ["-machine", "pc", "-m", "128"],
               ["Memory: no complete BIOS E820 map"], 6144, 6144, args.legacy_bios_image)
@@ -46,6 +48,10 @@ if __name__ == "__main__":
                   ["-machine", machine, "-m", "256",
                    "-drive", f"if=pflash,format=raw,readonly=on,file={firmware}"],
                   efi, 128 * 1024, 198 * 1024, args.usb_image)
+        check("x64 UEFI 1 GiB",
+              ["-machine", "q35", "-m", "1024", "-drive",
+               f"if=pflash,format=raw,readonly=on,file={ovmf_x64_fd()}"],
+              efi, 850 * 1024, 966 * 1024, args.usb_image)
     if args.legacy_efi_image:
         check("old x64 EFI 256 MiB",
               ["-machine", "q35", "-m", "256", "-drive",

@@ -704,6 +704,7 @@ static int gw_cursor_old_in_win(gw_window_t *w)
  * ================================================================== */
 static gw_window_t gw_windows[GW_MAX_WINDOWS];
 static gw_window_t *gw_focused_wnd = NULL;
+static void gw_native_closed(gw_window_t *w);
 
 void gw_init(void)
 {
@@ -839,6 +840,7 @@ gw_window_t *gw_create(const char *title, int x, int y, int w, int h, int flags)
         wnd->app = -1;
         wnd->save_x = x; wnd->save_y = y; wnd->save_w = w; wnd->save_h = h;
         wnd->draw = NULL; wnd->key = NULL; wnd->click = NULL; wnd->mousedown = NULL;
+        wnd->mousemove = NULL;
         wnd->user = NULL;
         int n = 0;
         if (title) {
@@ -854,6 +856,7 @@ gw_window_t *gw_create(const char *title, int x, int y, int w, int h, int flags)
 void gw_close(gw_window_t *w)
 {
     if (!w) return;
+    gw_native_closed(w);
     if (w->app == GW_APP_BROWSER) wv_close();
     w->used = 0;
     w->hidden = 0;
@@ -885,7 +888,7 @@ void gw_restore(gw_window_t *w)
  * 最大化 = 铺满桌面可用区（顶栏/底栏/Dock 之间的区域），还原 = 恢复保存的几何 */
 void gw_toggle_max(gw_window_t *w)
 {
-    if (!w) return;
+    if (!w || (w->flags & GW_F_FIXED_SIZE)) return;
     if (!w->maximized) {
         w->save_x = w->x; w->save_y = w->y;
         w->save_w = w->w; w->save_h = w->h;
@@ -2734,6 +2737,7 @@ void gw_launch_app(int idx)
 
 static int gw_chromium_pid;
 static int gw_chromium_missing;
+#include "gfxnative.inc"
 
 static void gw_chromium_status_draw(gw_window_t *w)
 {
@@ -2754,7 +2758,11 @@ static void gw_launch_chromium(void)
 {
     if (!user_signed_in()) return;
     shell_reap_background();
-    if (gw_chromium_pid > 0 && task_find(gw_chromium_pid)) return;
+    if (gw_chromium_pid > 0 && task_find(gw_chromium_pid)) {
+        if (gw_native.window) { gw_restore(gw_native.window); gw_dirty = 1; }
+        return;
+    }
+    gw_native_drop();
 
     /* Absolute path, independent of the terminal's current directory.
      * Never fall back to an admin's installation when running as a confined user. */
@@ -2768,8 +2776,9 @@ static void gw_launch_chromium(void)
     uint32_t size;
     uint8_t is_dir;
     gw_chromium_missing = fs_stat(path, &size, &is_dir) != 0;
-    gw_chromium_pid = gw_chromium_missing || is_dir || !size ? -1 :
-                      shell_launch_background("Chromium", path, 0);
+    gw_chromium_pid = -1;
+    if (!gw_chromium_missing && !is_dir && size)
+        shell_launch_background_slot("Chromium", path, 0, &gw_chromium_pid);
 
     gw_window_t *status = NULL;
     for (int i = 0; i < GW_MAX_WINDOWS; i++) {
@@ -4744,6 +4753,8 @@ static int gw_session_dialog(int mode)
 void gw_forget_session(void)
 {
     /* A different account must not inherit cached text or a previous desktop. */
+    gw_chromium_pid = 0;
+    gw_native_drop();
     auth_wipe(gw_windows, sizeof(gw_windows));
     auth_wipe(fm_entries, sizeof(fm_entries));
     auth_wipe(fm_file_buf, sizeof(fm_file_buf));
@@ -4860,6 +4871,11 @@ void gw_demo(void)
         int wheel;
         while ((wheel=mouse_get_wheel())!=0) {
             gw_window_t *w=gw_focused_wnd;
+            if (!gw_session_request && !gw_start_menu_active && w && w == gw_native.window &&
+                !w->hidden && !w->moving && mx >= gw_ox(w) && my >= gw_oy(w) &&
+                mx - gw_ox(w) < (int)gw_native.display.width &&
+                my - gw_oy(w) < (int)gw_native.display.height)
+                gw_native_event(CERULIA_DESK_WHEEL, mx-gw_ox(w), my-gw_oy(w), wheel);
             if(!gw_session_request && !gw_start_menu_active && w && w->used && !w->hidden &&
                !w->moving && w->app==GW_APP_BROWSER && !gw_in_taskbar(my) &&
                mx>w->x && mx<w->x+w->w-1 && my>=w->y+38 && my<w->y+w->h-1){
@@ -4890,6 +4906,7 @@ void gw_demo(void)
             continue;
         }
         if (gw_quit) break;
+        gw_native_service();
 
         /* 事件处理可能整段跑一个游戏（桌面图标双击 -> gw_run_game 阻塞），
          * 游戏自带光标协议、自己擦自己画。它的擦除时刻不能算进本帧的
@@ -5035,6 +5052,9 @@ void gw_demo(void)
      * 且不更新 terminal_row/column，若不清 hook，返回文本模式后 shell 的
      * banner/提示符/命令输出仍被重定向到已不可见的 GUI 缓冲，屏幕只剩按键回显，
      * 行列状态与屏幕脱节，表现为"显示不完整 + 按键出竖线 + clear 无效"。 */
+    gw_gui_active = 0;
+    gw_chromium_pid = 0;
+    gw_native_drop();
     terminal_set_gfx_hook(NULL);
     gfx_restore_text();
     if (changed_user) terminal_reset_session();

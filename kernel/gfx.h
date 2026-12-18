@@ -43,6 +43,7 @@ void gfx_load_font(void);       // 从 VGA 字体 ROM 读取 8x8 字体
 void gfx_putpixel(int x, int y, uint8_t color);
 void gfx_bitmap565(int x,int y,int w,int h,const uint16_t *src,int sw,int sh);
 void gfx_rgb_fill(int x,int y,int w,int h,uint32_t rgb);
+void gfx_xrgb_span(int x, int y, const uint32_t *pixels, int count);
 int gfx_css_text(int x,int y,const char *s,uint32_t n,unsigned size,uint32_t rgb);
 int gfx_css_cell(const char *s,uint32_t n,uint32_t *bytes,unsigned size);
 void gfx_fill_rect(int x, int y, int w, int h, uint8_t color);

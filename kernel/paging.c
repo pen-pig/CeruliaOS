@@ -32,10 +32,18 @@
 
 #define PD  ((volatile uint32_t *)PAGING_PD_ADDR)
 #define PDE_USER_IMAGE 0x200u /* PDE only: process-owned ELF/stack page table */
-_Static_assert(USER_IMAGE_WIDE_BASE >= PMM_POOL_END && USER_IMAGE_WIDE_END <= USERVM_BASE,
+_Static_assert(USER_IMAGE_WIDE_BASE >= PMM_IDENTITY_END && USER_IMAGE_WIDE_END <= USERVM_BASE,
                "wide ELF window must not overlap the PMM direct map or anonymous mappings");
 _Static_assert(!(USER_IMAGE_WIDE_BASE & 0x3fffffu) && !(USER_IMAGE_WIDE_END & 0x3fffffu),
                "wide ELF window must cover whole PDEs");
+
+/* Keep the boot MMIO page-table pool independent of installed RAM. These
+ * tables live in kernel BSS and are shared supervisor-only by all CR3s. */
+#define ALIAS_TABLES ((PMM_POOL_END - PMM_IDENTITY_END) >> 22)
+_Static_assert(PMM_ALIAS_BASE >= USERVM_END && !(PMM_ALIAS_BASE & 0x3fffffu) &&
+               PMM_ALIAS_BASE + (PMM_POOL_END - PMM_IDENTITY_END) <= PAGING_MMIO64_VA,
+               "PMM aliases overlap user memory or the PAE MMIO window");
+static uint32_t alias_pt[ALIAS_TABLES][1024] __attribute__((aligned(PAGE_SIZE)));
 
 static uint32_t g_pt_used;          /* 已分配的页表数 */
 static uint32_t g_mapped;           /* 已映射页数（统计用） */
@@ -133,6 +141,17 @@ static int paging_map_locked(uint32_t virt, uint32_t phys, uint32_t flags) {
      * a driver and a process could otherwise disagree on that address. */
     if (g_user_dirs && virt >= USER_IMAGE_WIDE_BASE && virt < USER_IMAGE_WIDE_END &&
         !(PD[pdi] & PTE_P)) return -1;
+    if ((flags & PTE_RAM_ALIAS) && phys >= PMM_IDENTITY_END) {
+        if (phys >= PMM_POOL_END || virt != (uint32_t)pmm_pointer(phys) ||
+            pd_active() != PD || g_user_dirs || (flags & PTE_US)) return -1;
+        /* If a framebuffer/device already occupies part of this PDE, use
+         * its existing table. PMM admission separately excludes mapped PTEs. */
+        if (!(PD[pdi] & PTE_P)) {
+            uint32_t *page = alias_pt[pdi - (PMM_ALIAS_BASE >> 22)];
+            memset(page, 0, PAGE_SIZE);
+            PD[pdi] = (uint32_t)page | PTE_P | PTE_RW;
+        }
+    }
     volatile uint32_t *pt = pt_for(virt, 1);
     if (!pt) return -1;
 
@@ -227,6 +246,26 @@ int paging_user_map(uint32_t pd_phys, uint32_t virt, uint32_t phys, uint32_t fla
     uint32_t *pte = &pt[(virt >> 12) & 0x3FFu];
     if (*pte & PTE_P) return -1;
     *pte = phys | PTE_P | PTE_US | (flags & PTE_RW);
+    return 0;
+}
+
+/* Image tables are private to one process. This operation can only remove
+ * write permission; never replace a frame or grant access to a new page. */
+int paging_user_seal_image(uint32_t pd, uint32_t va, uint32_t bytes) {
+    if (!pd || pd == PAGING_PD_ADDR || !bytes || ((va | bytes) & (PAGE_SIZE-1)) ||
+        !((va >= USER_IMAGE_BASE && va < USER_IMAGE_END && bytes <= USER_IMAGE_END-va) ||
+          (va >= USER_IMAGE_WIDE_BASE && va < USER_IMAGE_WIDE_END && bytes <= USER_IMAGE_WIDE_END-va)))
+        return -1;
+    for (uint32_t at = va; at < va + bytes; at += PAGE_SIZE) {
+        uint32_t flags;
+        if (!(((uint32_t *)pd)[at >> 22] & PDE_USER_IMAGE) ||
+            paging_query_pd(pd, at, 0, &flags) || !(flags & PTE_US)) return -1;
+    }
+    for (uint32_t at = va; at < va + bytes; at += PAGE_SIZE) {
+        uint32_t *pt = (uint32_t *)(((uint32_t *)pd)[at >> 22] & 0xfffff000u);
+        pt[(at >> 12) & 1023u] &= ~PTE_RW;
+    }
+    paging_switch_cr3(pd);
     return 0;
 }
 

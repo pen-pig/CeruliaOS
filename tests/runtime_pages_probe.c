@@ -56,6 +56,7 @@ int main(int argc, char **argv, char **env) {
     int legacy = cerulia_call3(SYS_VM_ALLOC, P, 0, 0);
     CHECK(legacy > 0 && ((uint32_t)legacy < ptr(base) || (uint32_t)legacy >= ptr(base) + 96u * MIB));
     CHECK(cerulia_pages_commit((void *)(uintptr_t)(uint32_t)legacy, P, 0) == -1);
+    CHECK(cerulia_pages_release_tail((void *)(uintptr_t)(uint32_t)legacy, P) == -1);
     CHECK(cerulia_pages_release((void *)(uintptr_t)(uint32_t)legacy) == 0);
 
     uint32_t *p = (uint32_t *)(base + 4u * MIB - P); /* span two page tables */
@@ -105,7 +106,19 @@ int main(int argc, char **argv, char **env) {
     CHECK(cerulia_pages_release((void *)(uintptr_t)(uint32_t)stack) == 0);
     CHECK(cerulia_pages_release(base) == 0);
     CHECK(cerulia_pages_reserve(96u * MIB, 8u * MIB, base) == base);
-    CHECK(cerulia_pages_release(base) == 0);
+    if (caps & RUNTIME_CAP_VM_RELEASE_TAIL) {
+        unsigned char *tail = (unsigned char *)base + 96u * MIB - P;
+        CHECK(cerulia_pages_commit(tail, P, 0) == 0);
+        *tail = 11;
+        CHECK(cerulia_pages_release_tail(base, P) == -1 && *tail == 11);
+        CHECK(cerulia_pages_release_tail(tail, P) == 0);
+        CHECK(cerulia_pages_reserve(P, P, tail) == tail);
+        CHECK(cerulia_pages_commit(tail, P, 0) == 0 && *tail == 0);
+        CHECK(cerulia_pages_release_tail(tail, P) == 0);
+        CHECK(cerulia_pages_release_tail(base, 96u * MIB - P) == 0);
+    } else {
+        CHECK(cerulia_pages_release(base) == 0);
+    }
     PRINT("PAGES reservation PASS\n");
     return 0;
 }

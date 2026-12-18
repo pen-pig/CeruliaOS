@@ -15,6 +15,7 @@ PHDRS
     code PT_LOAD FLAGS(5);  /* PF_R | PF_X */
     data PT_LOAD FLAGS(6);  /* PF_R | PF_W */
     tls  PT_TLS  FLAGS(4);
+    note PT_NOTE FLAGS(4);
 }
 
 SECTIONS
@@ -26,6 +27,11 @@ SECTIONS
     /* Keep data in the same read-only segment without letting CPU guards
      * mistake Unicode or math tables for executable machine code. */
     .rodata : { *(.rodata*) } :code
+    /* Only the Chromium target emits this section. Keep it even with
+     * --gc-sections and also expose it to the build/test packager. */
+    .note.cerulia.chromium : ALIGN(4) {
+        KEEP(*(.note.cerulia.chromium))
+    } :code :note
     .preinit_array : ALIGN(4) {
         PROVIDE_HIDDEN(__preinit_array_start = .);
         KEEP(*(.preinit_array))

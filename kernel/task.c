@@ -24,7 +24,7 @@
  * 踩到的就是这里。越界写穿的后果是改掉相邻任务的栈或别的静态数据 —— 曾经
  * cmd_ls 的 entries[64] 就是这么把 fs.c 的 ro_cwd 写坏的，症状是提示符变成
  * `[A.TXT]`，看着像文件系统坏了。守卫见 kernel/stackchk.c。
- * 代价 8*64B=512B。 */
+ * 每个槽位多占 KS_GUARD 字节。 */
 static uint8_t g_kstack_area[MAX_TASKS][KS_GUARD + TASK_KSIZE]
     __attribute__((section(".bss.kstack"), aligned(16)));
 
@@ -36,7 +36,7 @@ static uint32_t ks_base(uint32_t slot) {
 /* ---- 栈守卫巡检（IRQ0）----
  * 只在 shell 里手动敲 stackchk 的话，"跑着跑着写穿了"没人知道——等到发现
  * 时现场早没了。所以 IRQ0 每 STACKCHK_TICK_MS 巡检一次全部已装载的槽位。
- * 开销：每槽几十字节比较（8 槽 ≈ 640B 读），相对 1ms 一次的 IRQ0 可忽略。
+ * 开销：每槽几十字节比较，相对 1ms 一次的 IRQ0 可忽略。
  *
  * 这里**只报告、不停机**：中断上下文里 panic 会把一次"某个任务的栈快满了"
  * 变成整机不可用，还掩盖第一现场。处置交给 shell 的 stackchk（它能给出
@@ -147,6 +147,8 @@ void task_init(void) {
         g_tasks[i].thread_owner = 0;
         g_tasks[i].thread_stack = g_tasks[i].word_wait_slot = 0;
         g_tasks[i].word_wait_flags = 0;
+        g_tasks[i].pin_low = g_tasks[i].pin_high = 0;
+        g_tasks[i].file_reads = g_tasks[i].closing = 0;
         g_tasks[i].exit_code = 0;
         g_tasks[i].user_stack_phys = 0;
         g_tasks[i].user_stack_pages = 0;
@@ -211,6 +213,8 @@ int task_create(const char *name, void (*fn)(void *), void *arg) {
     t->thread_owner = 0;
     t->thread_stack = t->word_wait_slot = 0;
     t->word_wait_flags = 0;
+    t->pin_low = t->pin_high = 0;
+    t->file_reads = t->closing = 0;
     t->exit_code  = 0;
     t->user_stack_phys = 0;
     t->user_stack_pages = 0;
@@ -284,6 +288,8 @@ int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
     t->thread_owner = 0;
     t->thread_stack = t->word_wait_slot = 0;
     t->word_wait_flags = 0;
+    t->pin_low = t->pin_high = 0;
+    t->file_reads = t->closing = 0;
     t->exit_code  = 0;
     t->user_stack_phys = 0;
     t->user_stack_pages = 0;
@@ -350,7 +356,8 @@ int task_has_live_threads(const task_t *owner) {
 
 int task_create_thread(uint32_t entry, uint32_t stack_base, uint32_t arg) {
     task_t *owner = task_current();
-    if (!owner || !owner->is_user || !owner->pd_phys || owner->thread_owner || owner->web)
+    if (owner && owner->thread_owner) owner = owner->thread_owner;
+    if (!owner || !owner->is_user || !owner->pd_phys || owner->web || owner->closing)
         return -1;
     uint32_t irq = irq_save_disable();
     uint32_t top = uservm_thread_stack_top(&owner->vm, stack_base);
@@ -393,12 +400,15 @@ static void task_clear_user_slot(task_t *t) {
     t->thread_stack = 0;
     t->word_wait_slot = 0;
     t->word_wait_flags = 0;
+    t->pin_low = t->pin_high = 0;
+    t->file_reads = t->closing = 0;
     t->name[0] = '\0';
 }
 
-int task_join_thread(int tid, uint32_t *status) {
-    task_t *owner = task_current();
-    if (!owner || !owner->is_user || owner->thread_owner) return -1;
+int task_join_thread(int tid, uint32_t *status, int nonblock) {
+    task_t *me = task_current();
+    if (!me || !me->is_user || tid <= 0 || (uint32_t)tid == me->pid) return -1;
+    task_t *owner = me->thread_owner ? me->thread_owner : me;
     for (;;) {
         uint32_t irq = irq_save_disable();
         task_t *t = task_find(tid);
@@ -409,6 +419,7 @@ int task_join_thread(int tid, uint32_t *status) {
             irq_restore(irq);
             return tid;
         }
+        if (nonblock) { irq_restore(irq); return 0; }
         task_sleep(&g_wq_reap, 0);
         irq_restore(irq);
     }
@@ -545,7 +556,7 @@ int task_fork(void *syscall_frame) {
 
     /* 2) ELF 段和 TLS 模板复制，数据帧不要求连续。 */
     elf_image_t child_img;
-    int fail = elf_clone(&parent->img, pd_phys, &child_img) != 0;
+    int fail = elf_clone(&parent->img, parent->pd_phys, pd_phys, &child_img) != 0;
 
     /* 3) 复制用户栈（连续块） */
     uint32_t child_stack = 0;
@@ -598,6 +609,8 @@ int task_fork(void *syscall_frame) {
     c->thread_owner = 0;
     c->thread_stack = c->word_wait_slot = 0;
     c->word_wait_flags = 0;
+    c->pin_low = c->pin_high = 0;
+    c->file_reads = c->closing = 0;
     /* The parent's live registers are not necessarily in parent->fpu:
      * fork returns with identical floating-point state in both tasks. */
     c->fpu_saved  = fpu_available();
@@ -812,11 +825,15 @@ static struct {
 
 static void task_drop_workers(task_t *owner) {
     uint32_t irq = irq_save_disable();
+    /* Never cancel a worker holding the FS lock, device state or unpublished
+     * frames. Block new reads first, then drain those already in the kernel. */
+    owner->closing = 1;
+    while (owner->file_reads) task_sleep_impl(&g_wq_reap, 2, 1);
     for (uint32_t i = 0; i < MAX_TASKS; ++i) {
         task_t *t = &g_tasks[i];
         if (t->thread_owner != owner) continue;
-        /* The worker ABI permits only word waits to sleep; a canceled worker
-         * never resumes that syscall, so release its queue entry/key here. */
+        /* A canceled worker never resumes its join or word wait. Unlink
+         * both kinds of queue, but only word waits hold a key reference. */
         if (t->wait_q) wq_remove(t->wait_q, (int)i);
         if (t->word_wait_slot) --g_word_wait[t->word_wait_slot - 1].refs;
         task_clear_user_slot(t);
@@ -827,7 +844,7 @@ static void task_drop_workers(task_t *owner) {
 int task_wait_word(uint32_t key, uint32_t expected, uint32_t timeout_ms) {
     if (!g_ready || g_lock_depth || !key || (key & 3u) || timeout_ms > 0x7fffffffu) return -1;
     uint32_t irq = irq_save_disable();
-    if (*(const volatile uint32_t *)key != expected) {
+    if (*(const volatile uint32_t *)pmm_pointer(key) != expected) {
         irq_restore(irq);
         return 1;
     }

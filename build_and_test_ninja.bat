@@ -5,6 +5,9 @@ cd /d "%~dp0"
 rem ===== build-only mode: build only, no QEMU, no pause =====
 set "BUILD_ONLY=0"
 if /i "%~1"=="build-only" set "BUILD_ONLY=1"
+if /i "%~1"=="no-run" set "BUILD_ONLY=1"
+set "CHROMIUM_ONLY=0"
+if /i "%~1"=="chromium" set "CHROMIUM_ONLY=1"
 
 rem ===== locate python =====
 set "PYEXE="
@@ -27,6 +30,22 @@ if errorlevel 1 (
 )
 rem Ninja rules also invoke python; use the same validated interpreter there.
 for %%P in ("%PYEXE%") do set "PATH=%%~dpP;%PATH%"
+
+rem Build the configured browser before touching the OS or VM. A normal build
+rem still works without a Cerulia GN target; chromium mode requires one.
+if "%EZOS_SKIP_CHROMIUM%"=="1" (
+    if "%CHROMIUM_ONLY%"=="1" (
+        echo [ERROR] chromium mode conflicts with EZOS_SKIP_CHROMIUM=1.
+        exit /b 1
+    )
+) else (
+    if "%CHROMIUM_ONLY%"=="1" (
+        "%PYEXE%" -u tools\build_chromium_native.py --require
+    ) else (
+        "%PYEXE%" -u tools\build_chromium_native.py
+    )
+    if errorlevel 1 exit /b 1
+)
 
 rem Catch incomplete checkouts before Ninja reports a generated file missing.
 "%PYEXE%" tools/check_build_inputs.py
@@ -72,8 +91,9 @@ if not exist "%NINJA%" (
     set "NINJA=ninja"
 )
 
-rem ===== parallel build -j = CPU logical cores =====
-set "NINJA_JOBS=%NUMBER_OF_PROCESSORS%"
+rem Keep local builds cool; native Chromium always uses a single worker.
+set "NINJA_JOBS=2"
+if defined EZOS_BUILD_JOBS set "NINJA_JOBS=%EZOS_BUILD_JOBS%"
 if "%EZOS_SKIP_RUSTZIG%"=="" (
     echo [kernel] Rust and Zig are incremental. Ninja only prints CARGO/ZIG when rebuilding them.
 ) else (
@@ -85,6 +105,7 @@ if "%EZOS_SKIP_CHROMIUM%"=="1" (
     "%PYEXE%" -u tools\build_chromium_port.py
     if errorlevel 1 exit /b 1
 )
+if "%CHROMIUM_ONLY%"=="1" goto chromium
 if /i "%~1"=="vmware" goto vmware
 if "%BUILD_ONLY%"=="1" (
     echo [build-only] ninja -j%NINJA_JOBS% building os-image.bin, no QEMU...
@@ -96,10 +117,19 @@ if "%BUILD_ONLY%"=="1" (
     echo [build-only] build done: os-image.bin
     exit /b 0
 )
+if defined EZOS_CHROMIUM_OUT if not "%EZOS_SKIP_CHROMIUM%"=="1" goto chromium
 echo [parallel] ninja -j%NINJA_JOBS% building and launching QEMU...
 "%NINJA%" -f "%~dp0build_auto.ninja" -j%NINJA_JOBS% run
 set "RUN_RC=%ERRORLEVEL%"
 pause
+exit /b %RUN_RC%
+
+:chromium
+"%NINJA%" -f "%~dp0build_auto.ninja" -j%NINJA_JOBS% os-image.bin
+if errorlevel 1 exit /b 1
+"%PYEXE%" -u tools\build_chromium_native.py --run
+set "RUN_RC=%ERRORLEVEL%"
+if "%CHROMIUM_ONLY%"=="0" pause
 exit /b %RUN_RC%
 
 :vmware

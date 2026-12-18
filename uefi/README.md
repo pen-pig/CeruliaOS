@@ -178,7 +178,7 @@ U3 加载并跳转内核后，要让内核能访问该 LFB，必须：
 - `EZEFI:uefi magic@0x5010 ok` 在 0x5010 写下 `'UEFI'`（0x55454649）供内核识别启动路径
 - `EZEFI:map n=<N>`            ExitBootServices 前取到内存映射描述符
 - `EZEFI:ebs ok`               ExitBootServices 成功
-- `EZEFI:mmap handoff size=<N>` 把与页池有关的描述符交接给内核（头 @0x5020，表 @0x5100）。只有 0x5030 的完整性标记存在，内核才允许使用经固件确认的 64–256 MiB 扩展页；旧加载器仍走低页池。
+- `EZEFI:mmap handoff size=<N>` 把与页池有关的描述符交接给内核（头 @0x5020，表 @0x5100）。只有 0x5030 的完整性标记存在，内核才允许使用经固件确认的 64–1024 MiB 扩展页；其中 256 MiB 以上的页仅供分散分配。旧加载器仍走低页池。
 
 ## U3：内核接收 UEFI 启动参数 + legacy/UEFI 双路径（提交 9bd0c3a）
 

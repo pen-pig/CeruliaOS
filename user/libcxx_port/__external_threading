@@ -1,0 +1,63 @@
+#ifndef CERULIA_LIBCXX_EXTERNAL_THREADING
+#define CERULIA_LIBCXX_EXTERNAL_THREADING
+
+#include <__chrono/duration.h>
+#include <__config>
+#include "runtime_sync.h"
+
+// Native Cerulia types, not ABI-compatible with pthreads.
+// These out-of-line functions cross the runtime ABI. The default libc++ 24
+// header pragmas would give them a different tag for each C++ dialect.
+namespace std { inline namespace _LIBCPP_ABI_NAMESPACE {
+
+struct __libcpp_timespec_t { int64_t tv_sec; int32_t tv_nsec; };
+using __libcpp_mutex_t = cerulia_mutex_t;
+using __libcpp_condvar_t = cerulia_cond_t;
+struct __libcpp_recursive_mutex_t {
+    cerulia_mutex_t lock;
+    uint32_t owner;
+    uint32_t depth;
+};
+using __libcpp_exec_once_flag = uint32_t;
+using __libcpp_thread_id = uint32_t;
+using __libcpp_thread_t = uint32_t;
+using __libcpp_tls_key = uint32_t;
+#define _LIBCPP_MUTEX_INITIALIZER CERULIA_MUTEX_INIT
+#define _LIBCPP_CONDVAR_INITIALIZER CERULIA_COND_INIT
+#define _LIBCPP_EXEC_ONCE_INITIALIZER 0u
+#define _LIBCPP_NULL_THREAD 0u
+#define _LIBCPP_TLS_DESTRUCTOR_CC
+
+int __libcpp_mutex_lock(__libcpp_mutex_t*);
+bool __libcpp_mutex_trylock(__libcpp_mutex_t*);
+int __libcpp_mutex_unlock(__libcpp_mutex_t*);
+int __libcpp_mutex_destroy(__libcpp_mutex_t*);
+int __libcpp_recursive_mutex_init(__libcpp_recursive_mutex_t*);
+int __libcpp_recursive_mutex_lock(__libcpp_recursive_mutex_t*);
+bool __libcpp_recursive_mutex_trylock(__libcpp_recursive_mutex_t*);
+int __libcpp_recursive_mutex_unlock(__libcpp_recursive_mutex_t*);
+int __libcpp_recursive_mutex_destroy(__libcpp_recursive_mutex_t*);
+int __libcpp_condvar_signal(__libcpp_condvar_t*);
+int __libcpp_condvar_broadcast(__libcpp_condvar_t*);
+int __libcpp_condvar_wait(__libcpp_condvar_t*, __libcpp_mutex_t*);
+int __libcpp_condvar_timedwait(__libcpp_condvar_t*, __libcpp_mutex_t*, __libcpp_timespec_t*);
+int __libcpp_condvar_destroy(__libcpp_condvar_t*);
+int __libcpp_execute_once(__libcpp_exec_once_flag*, void (*)());
+int __libcpp_thread_create(__libcpp_thread_t*, void* (*)(void*), void*);
+int __libcpp_thread_join(__libcpp_thread_t*);
+int __libcpp_thread_detach(__libcpp_thread_t*);
+__libcpp_thread_id __libcpp_thread_get_current_id();
+void __libcpp_thread_yield();
+void __libcpp_thread_sleep_for(const chrono::nanoseconds&);
+int __libcpp_tls_create(__libcpp_tls_key*, void (*)(void*));
+void* __libcpp_tls_get(__libcpp_tls_key);
+int __libcpp_tls_set(__libcpp_tls_key, void*);
+}}
+_LIBCPP_BEGIN_NAMESPACE_STD
+inline bool __libcpp_thread_isnull(const __libcpp_thread_t* t) { return *t == 0; }
+inline __libcpp_thread_id __libcpp_thread_get_id(const __libcpp_thread_t* t) { return *t; }
+inline bool __libcpp_thread_id_equal(__libcpp_thread_id a, __libcpp_thread_id b) { return a == b; }
+inline bool __libcpp_thread_id_less(__libcpp_thread_id a, __libcpp_thread_id b) { return a < b; }
+
+_LIBCPP_END_NAMESPACE_STD
+#endif

@@ -1116,7 +1116,8 @@ static int fat_free_chain(uint32_t first) {
 
 /* ============ 文件读取 ============ */
 
-int fat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx) {
+int fat_read_range_into(const char *name, uint32_t offset, uint32_t max_size,
+                        file_sink_fn sink, void *ctx) {
     if (!fat_type || !sink) return -1;
     uint32_t dir = 0;
     char leaf[128];
@@ -1124,27 +1125,39 @@ int fat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, v
     fat_dirent_t de;
     if (fat_find_entry(dir, leaf, &de) != 0) return -1;
     if (de.is_dir) return -1;
-    if (de.size == 0 || de.first_cluster == 0) return 0;
+    if (offset >= de.size || de.first_cluster == 0 || !max_size) return 0;
+    if (max_size > de.size - offset) max_size = de.size - offset;
 
     uint32_t cluster_size = (uint32_t)fi.bytes_per_sector * fi.sectors_per_cluster;
     uint32_t bytes_read = 0;
     uint32_t cur = de.first_cluster;
-    uint32_t steps = 0;
-    while (bytes_read < de.size && bytes_read < max_size &&
+    uint32_t steps = offset / cluster_size;
+    if (steps >= fi.cluster_count) return -1;
+    for (uint32_t i = 0; i < steps; ++i) {
+        if (cur < 2 || cur >= fi.cluster_count + 2 || fat_is_eoc(cur) || fat_is_bad(cur))
+            return -1;
+        cur = fat_entry_get(cur);
+    }
+    uint32_t skip = offset % cluster_size;
+    while (bytes_read < max_size &&
            cur >= 2 && cur < fi.cluster_count + 2 &&
            steps < fi.cluster_count + 2) {
         if (fat_read_cluster(cur, io_scratch) != 0) return -1;
-        uint32_t to_copy = de.size - bytes_read;
-        if (to_copy > cluster_size) to_copy = cluster_size;
+        uint32_t to_copy = cluster_size - skip;
         if (to_copy > max_size - bytes_read) to_copy = max_size - bytes_read;
-        if (sink(ctx, bytes_read, io_scratch, to_copy) != 0) return -1;
+        if (sink(ctx, bytes_read, io_scratch + skip, to_copy) != 0) return -1;
         bytes_read += to_copy;
-        if (bytes_read >= de.size || bytes_read >= max_size) break;
+        skip = 0;
+        if (bytes_read >= max_size) break;
         cur = fat_entry_get(cur);
         if (fat_is_eoc(cur) || fat_is_bad(cur)) break;
         steps++;
     }
     return (int)bytes_read;
+}
+
+int fat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx) {
+    return fat_read_range_into(name, 0, max_size, sink, ctx);
 }
 
 static int fat_linear_sink(void *ctx, uint32_t off, const uint8_t *data, uint32_t size) {

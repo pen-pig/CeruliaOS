@@ -18,6 +18,8 @@ extern "C" {
  * The application supplies main with C linkage, even in freestanding C++. */
 int main(int argc, char **argv, char **envp);
 extern char **environ;
+/* Absolute name supplied by the native launcher; NULL for relative argv[0]. */
+const char *cerulia_executable_path(void);
 #ifndef CERULIA_USE_STDLIB_DECLS
 void *malloc(size_t bytes) CERULIA_NOEXCEPT;
 void *aligned_alloc(size_t alignment, size_t bytes) CERULIA_NOEXCEPT;

@@ -251,7 +251,7 @@ static int copy_segment(const elf_input_t *input, uint32_t off, pmm_frames_t *no
         for (uint32_t i = 0; n && i < node->count; ++i) {
             uint32_t take = PAGE_SIZE - skip;
             if (take > n) take = n;
-            if (input_read(input, off, (void *)(node->phys[i] + skip), take) != 0) return -1;
+            if (input_read(input, off, pmm_pointer(node->phys[i] + skip), take) != 0) return -1;
             off += take;
             n -= take;
             skip = 0;
@@ -259,7 +259,26 @@ static int copy_segment(const elf_input_t *input, uint32_t off, pmm_frames_t *no
     return n ? -1 : 0;
 }
 
-int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char **why) {
+/* PT_LOAD file ranges can alias one another or the TLS initializer even
+ * when their virtual ranges are disjoint. Only take exclusive file pages
+ * after validating and copying the entire program header table. */
+static int can_take_segment(const elf32_phdr_t *ph, uint16_t count, uint16_t i) {
+    const elf32_phdr_t *p = &ph[i];
+    if (!p->p_filesz || p->p_filesz != p->p_memsz ||
+        (p->p_offset ^ p->p_vaddr) & (PAGE_SIZE - 1u)) return 0;
+    uint32_t first = p->p_offset / PAGE_SIZE;
+    uint32_t last = (p->p_offset + p->p_filesz - 1u) / PAGE_SIZE;
+    for (uint16_t j = 0; j < count; ++j) {
+        if (i == j || (ph[j].p_type != PT_LOAD && ph[j].p_type != PT_TLS) ||
+            !ph[j].p_memsz || !ph[j].p_filesz) continue;
+        if (ph[j].p_offset / PAGE_SIZE <= last &&
+            (ph[j].p_offset + ph[j].p_filesz - 1u) / PAGE_SIZE >= first) return 0;
+    }
+    return 1;
+}
+
+static int load_image(const elf_input_t *input, pmm_frames_t *snapshot,
+                      uint32_t pd, elf_image_t *img, const char **why) {
     #define FAIL(m) do { if (why) *why = (m); elf_release(img); return -1; } while (0)
 
     if (img == 0) { if (why) *why = "null image"; return -1; }
@@ -282,7 +301,10 @@ int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char
 
         if (img->nseg >= ELF_MAX_SEG) FAIL("segment table overflow");
 
-        pmm_frames_t *frames = pmm_frames_alloc(pages, 0);
+        int take = snapshot && can_take_segment(ph, eh.e_phnum, i);
+        pmm_frames_t *frames = take
+            ? pmm_frames_take(snapshot, ph[i].p_offset / PAGE_SIZE, pages)
+            : pmm_frames_alloc(pages, 0);
         if (!frames) FAIL("out of physical pages");
 
         uint32_t flags = ph[i].p_flags & PF_W ? PTE_RW : 0;
@@ -292,9 +314,17 @@ int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char
         img->seg[img->nseg].flags = flags;
         img->nseg++;
 
-        /* Allocator already cleared BSS/padding before installing final PTEs. */
-        if (copy_segment(input, ph[i].p_offset, frames, ph[i].p_vaddr - va_start,
-                         ph[i].p_filesz) != 0) FAIL("cannot read ELF segment");
+        uint32_t prefix = ph[i].p_vaddr - va_start;
+        if (take) {
+            /* Discard adjacent file bytes just as a zeroed private copy
+             * would, including when both edges are in the same page. */
+            uint32_t end = (prefix + ph[i].p_filesz) % PAGE_SIZE;
+            if (prefix) memset(pmm_pointer(frames->phys[0]), 0, prefix);
+            if (end) memset(pmm_pointer(pmm_frames_phys_at(frames, pages - 1u) + end),
+                            0, PAGE_SIZE - end);
+        } else if (copy_segment(input, ph[i].p_offset, frames, prefix, ph[i].p_filesz) != 0) {
+            FAIL("cannot read ELF segment");
+        }
         if (map_frames(pd, va_start, frames, flags) != 0)
             FAIL("ELF mapping conflict or no page table");
 
@@ -325,6 +355,16 @@ int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char
     #undef FAIL
 }
 
+int elf_load(const elf_input_t *input, uint32_t pd, elf_image_t *img, const char **why) {
+    return load_image(input, 0, pd, img, why);
+}
+
+int elf_load_staged(pmm_frames_t *frames, uint32_t size, uint32_t pd, elf_image_t *img,
+                    const char **why) {
+    const elf_input_t input = {.frames = frames, .size = size};
+    return load_image(&input, frames, pd, img, why);
+}
+
 void elf_release(elf_image_t *img) {
     elf_tls_free(&img->tls);
     img->tls = (elf_tls_t){0};
@@ -333,7 +373,7 @@ void elf_release(elf_image_t *img) {
     img->nseg = 0;
 }
 
-int elf_clone(const elf_image_t *src, uint32_t pd, elf_image_t *dst) {
+int elf_clone(const elf_image_t *src, uint32_t parent_pd, uint32_t pd, elf_image_t *dst) {
     dst->entry = src->entry;
     dst->brk = src->brk;
     dst->nseg = 0;
@@ -344,7 +384,14 @@ int elf_clone(const elf_image_t *src, uint32_t pd, elf_image_t *dst) {
         dst->seg[i] = src->seg[i];
         dst->seg[i].frames = frames;
         ++dst->nseg;
-        if (map_frames(pd, dst->seg[i].va, frames, dst->seg[i].flags) != 0) goto fail;
+        uint32_t va = dst->seg[i].va;
+        for (const pmm_frames_t *node = frames; node; node = node->next)
+            for (uint32_t j = 0; j < node->count; ++j, va += PAGE_SIZE) {
+                uint32_t flags;
+                if (paging_query_pd(parent_pd, va, 0, &flags) || !(flags & PTE_US) ||
+                    paging_user_map(pd, va, node->phys[j], flags & src->seg[i].flags & PTE_RW))
+                    goto fail;
+            }
     }
     if (elf_tls_clone(&src->tls, &dst->tls) != 0) goto fail;
     return 0;
@@ -471,7 +518,7 @@ int elf_selftest(elf_puts_fn out) {
         if (!ok) { out(why ? why : "?"); out("\n"); fail++; }
         if (ok) {
             /* 段只读（PF_W 未置）-> W^X：读可以，写应被拒 */
-            volatile uint8_t *code = (volatile uint8_t *)pmm_frames_phys_at(img.seg[0].frames, 0);
+            volatile uint8_t *code = pmm_pointer(pmm_frames_phys_at(img.seg[0].frames, 0));
             out("  payload at entry: ");
             out((code[0] == 0x90 && code[2] == 0xEB) ? "readback OK\n" : "readback FAIL\n");
             if (!(code[0] == 0x90 && code[2] == 0xEB)) fail++;

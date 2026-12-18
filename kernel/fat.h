@@ -44,6 +44,8 @@ const fat_info_t *fat_get_info(void);
 /* 与 exFAT 相同语义的文件/目录 API（fs.c 分发调用） */
 int      fat_read_file(const char *name, uint8_t *buffer, uint32_t max_size);
 int      fat_read_file_into(const char *name, uint32_t max_size, file_sink_fn sink, void *ctx);
+int      fat_read_range_into(const char *name, uint32_t offset, uint32_t max_size,
+                             file_sink_fn sink, void *ctx);
 uint32_t fat_get_file_size(const char *name);
 int      fat_create_file(const char *name, const uint8_t *data, uint32_t size);
 int      fat_delete_file(const char *name);

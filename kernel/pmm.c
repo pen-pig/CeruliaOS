@@ -86,7 +86,7 @@ uint32_t pmm_alloc_pages(uint32_t n) {
 
     /* First fit; never bridge firmware holes in a contiguous allocation. */
     uint32_t run = 0;
-    for (uint32_t i = 0; i < g_scan_end && n <= g_total - g_used; i++) {
+    for (uint32_t i = 0; i < g_scan_end && i < idx_of(PMM_IDENTITY_END) && n <= g_total - g_used; i++) {
         if (allowed(i) && !bit_get(i)) {
             run++;
             if (run == n) {
@@ -111,18 +111,21 @@ int pmm_alloc_scatter(uint32_t *out, uint32_t n) {
 
     uint32_t count = 0;
     uint32_t words = (g_scan_end + BITS_PER_WORD - 1u) / BITS_PER_WORD;
-    for (uint32_t w = 0; w < words && count < n; ++w) {
+    /* Prefer high frames, leaving identity-mapped RAM for page tables,
+     * kernel objects and stacks. Fill from the end to preserve ordering. */
+    for (uint32_t w = words; w && count < n;) {
+        --w;
         uint32_t available = g_usable[w] & ~g_bitmap[w];
         while (available && count < n) {
-            uint32_t bit = (uint32_t)__builtin_ctz(available);
+            uint32_t bit = 31u - (uint32_t)__builtin_clz(available);
             uint32_t mask = 1u << bit;
             available &= ~mask;
             g_bitmap[w] |= mask;
-            out[count++] = PMM_POOL_START + (w * BITS_PER_WORD + bit) * PMM_PAGE_SIZE;
+            out[n - ++count] = PMM_POOL_START + (w * BITS_PER_WORD + bit) * PMM_PAGE_SIZE;
         }
     }
     if (count != n) {
-        while (count) bit_clear(idx_of(out[--count]));
+        while (count) bit_clear(idx_of(out[n - count--]));
         irq_restore(f);
         return -1;
     }
@@ -137,10 +140,40 @@ _Static_assert(sizeof(pmm_frames_t) == PMM_PAGE_SIZE, "one frame-list node per p
 void pmm_frames_release(pmm_frames_t *head) {
     while (head) {
         pmm_frames_t *next = head->next;
-        for (uint32_t i = 0; i < head->count; ++i) pmm_free_page(head->phys[i]);
+        for (uint32_t i = 0; i < head->count; ++i)
+            if (head->phys[i]) pmm_free_page(head->phys[i]);
         pmm_free_page((uint32_t)head);
         head = next;
     }
+}
+
+pmm_frames_t *pmm_frames_take(pmm_frames_t *src, uint32_t first, uint32_t count) {
+    pmm_frames_t *head = 0, **link = &head;
+    while (src && first >= src->count) {
+        first -= src->count;
+        src = src->next;
+    }
+    /* Pack destination nodes exactly like pmm_frames_alloc so the resulting
+     * list can be cloned at fork even if first was mid-node. */
+    while (count) {
+        pmm_frames_t *node = (pmm_frames_t *)pmm_alloc_page();
+        if (!node) goto fail;
+        node->next = 0;
+        node->count = 0;
+        *link = node;
+        link = &node->next;
+        while (count && node->count < FRAMES_PER_NODE) {
+            if (!src || first >= src->count || !src->phys[first]) goto fail;
+            node->phys[node->count++] = src->phys[first];
+            src->phys[first] = 0;
+            if (++first == src->count) { first = 0; src = src->next; }
+            --count;
+        }
+    }
+    return head;
+fail:
+    pmm_frames_release(head);
+    return 0;
 }
 
 pmm_frames_t *pmm_frames_alloc(uint32_t pages, const pmm_frames_t *source) {
@@ -159,8 +192,8 @@ pmm_frames_t *pmm_frames_alloc(uint32_t pages, const pmm_frames_t *source) {
         if (pmm_alloc_scatter(node->phys, count) != 0) goto fail;
         node->count = count;
         for (uint32_t i = 0; i < count; ++i) {
-            void *page = (void *)node->phys[i];
-            if (source) memcpy(page, (const void *)source->phys[i], PMM_PAGE_SIZE);
+            void *page = pmm_pointer(node->phys[i]);
+            if (source) memcpy(page, pmm_pointer(source->phys[i]), PMM_PAGE_SIZE);
             else memset(page, 0, PMM_PAGE_SIZE);
         }
         if (source) source = source->next;
@@ -193,7 +226,8 @@ static int frame_io(const pmm_frames_t *node, uint32_t off, uint8_t *dst,
     while (size && node) {
         uint32_t n = PMM_PAGE_SIZE - skip;
         if (n > size) n = size;
-        void *page = (void *)(node->phys[index] + skip);
+        if (!node->phys[index]) return -1; /* transferred out of a snapshot */
+        void *page = pmm_pointer(node->phys[index] + skip);
         if (dst) { memcpy(dst, page, n); dst += n; }
         else { memcpy(page, src, n); src += n; }
         size -= n;
@@ -379,10 +413,12 @@ static void finish_handoff(void) {
     for (uint32_t i = 0; i < PMM_POOL_PAGES; ++i) {
         if (!allowed(i)) continue;
         uint32_t phys = PMM_POOL_START + i * PMM_PAGE_SIZE;
+        uint32_t va = (uint32_t)pmm_pointer(phys);
         if (phys >= PMM_EXT_START &&
-            /* In particular, never reclaim a mapped framebuffer. */
+            /* Never reclaim a framebuffer or overwrite an existing alias. */
             (paging_query(phys, 0, 0) == 0 ||
-             paging_map(phys, phys, PAGING_KRN_FLAGS | PTE_RAM_ALIAS) != 0)) {
+             (va != phys && paging_query(va, 0, 0) == 0) ||
+             paging_map(va, phys, PAGING_KRN_FLAGS | PTE_RAM_ALIAS) != 0)) {
             allow(i, 0);
             continue;
         }

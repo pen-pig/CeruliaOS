@@ -28,7 +28,7 @@
 #include "fpu.h"
 #include "uservm.h"
 
-#define MAX_TASKS      8
+#define MAX_TASKS      64
 #define TASK_KSIZE     0x4000u          /* 每任务内核栈 16KB */
 #define TASK_TIMESLICE 10               /* 时间片：10 个 PIT tick = 10ms */
 
@@ -80,6 +80,10 @@ typedef struct task {
     int          wait_next;         /* 所在等待队列链的 next（任务下标），-1 = 不在队 */
     uint32_t     wake_tick;         /* 定时睡眠的唤醒截止（g_pit_ticks），0 = 非定时 */
     wait_queue_t *wait_q;           /* 正在排队的队列（唤醒/超时摘链用） */
+    /* Half-open user range retained across a sleeping syscall; empty in ring 3. */
+    uint32_t     pin_low, pin_high;
+    /* Leader counts worker file operations which must unwind before teardown. */
+    uint32_t     file_reads, closing;
 } task_t;
 
 /* 初始化任务表，并把当前执行流（kernel_main）登记为 0 号任务。
@@ -100,7 +104,7 @@ int task_create(const char *name, void (*fn)(void *), void *arg);
 int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
                         uint32_t pd_phys, uint32_t tls_tp);
 int task_create_thread(uint32_t entry, uint32_t stack_base, uint32_t arg);
-int task_join_thread(int tid, uint32_t *status);
+int task_join_thread(int tid, uint32_t *status, int nonblock);
 int task_has_live_threads(const task_t *owner);
 
 /* 按 pid 找任务（找不到返回 0） */

@@ -1,0 +1,221 @@
+diff --git a/include/v8config.h b/include/v8config.h
+--- a/include/v8config.h
++++ b/include/v8config.h
+@@ -96,7 +96,12 @@
+ //  V8_OS_WIN           - Microsoft Windows
+ //  V8_OS_ZOS           - z/OS
+ 
+-#if defined(__ANDROID__)
++#if defined(__cerulia__)
++# define V8_OS_CERULIA 1
++# define V8_OS_POSIX 1
++# define V8_OS_STRING "cerulia"
++
++#elif defined(__ANDROID__)
+ # define V8_OS_ANDROID 1
+ # define V8_OS_LINUX 1
+ # define V8_OS_POSIX 1
+@@ -231,6 +236,10 @@
+ # define V8_TARGET_OS_ANDROID
+ #endif
+ 
++#ifdef V8_OS_CERULIA
++# define V8_TARGET_OS_CERULIA
++#endif
++
+ #ifdef V8_OS_FUCHSIA
+ # define V8_TARGET_OS_FUCHSIA
+ #endif
+@@ -259,6 +268,8 @@
+ 
+ #if defined(V8_TARGET_OS_ANDROID)
+ # define V8_TARGET_OS_STRING "android"
++#elif defined(V8_TARGET_OS_CERULIA)
++# define V8_TARGET_OS_STRING "cerulia"
+ #elif defined(V8_TARGET_OS_FUCHSIA)
+ # define V8_TARGET_OS_STRING "fuchsia"
+ #elif defined(V8_TARGET_OS_IOS)
+diff --git a/src/base/debug/stack_trace.cc b/src/base/debug/stack_trace.cc
+--- a/src/base/debug/stack_trace.cc
++++ b/src/base/debug/stack_trace.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "src/base/debug/stack_trace.h"
+ 
++#include <stdio.h>
+ #include <string.h>
+ 
+ #include <algorithm>
+@@ -14,6 +15,25 @@
+ namespace v8 {
+ namespace base {
+ namespace debug {
++
++#if V8_OS_CERULIA
++// No signal delivery or system unwinder. Always report the actual call
++// site; do not chase untrusted frame chains through unmapped stack pages.
++bool EnableInProcessStackDumping() { return false; }
++void DisableSignalStackDump() {}
++
++StackTrace::StackTrace() : count_(1) {
++  trace_[0] = __builtin_return_address(0);
++}
++
++void StackTrace::Print() const {
++  for (size_t i = 0; i < count_; ++i) fprintf(stderr, "%p\n", trace_[i]);
++}
++
++void StackTrace::OutputToStream(std::ostream* os) const {
++  for (size_t i = 0; i < count_; ++i) *os << trace_[i] << '\n';
++}
++#endif
+ 
+ StackTrace::StackTrace(const void* const* trace, size_t count) {
+   count = std::min(count, arraysize(trace_));
+diff --git a/src/base/platform/platform-posix.cc b/src/base/platform/platform-posix.cc
+--- a/src/base/platform/platform-posix.cc
++++ b/src/base/platform/platform-posix.cc
+@@ -42,6 +42,9 @@
+ #include "src/base/macros.h"
+ #include "src/base/platform/mutex.h"
+ #include "src/base/platform/platform-posix.h"
++#if V8_OS_CERULIA
++#include "src/base/platform/platform-posix-time.h"
++#endif
+ #include "src/base/platform/platform.h"
+ #include "src/base/platform/time.h"
+ #include "src/base/utils/random-number-generator.h"
+@@ -293,7 +296,7 @@
+ 
+ void OS::EnsureAlternativeSignalStackIsAvailableForCurrentThread() {
+ // sigaltstack() is forbidden on tvOS and its usage causes build errors.
+-#if !V8_OS_TVOS
++#if !V8_OS_TVOS && !V8_OS_CERULIA
+   stack_t ss, old_ss;
+   memset(&ss, 0, sizeof(stack_t));
+   memset(&old_ss, 0, sizeof(stack_t));
+@@ -941,7 +944,7 @@
+   return static_cast<int>(thread_self());
+ #elif V8_OS_FUCHSIA
+   return static_cast<int>(zx_thread_self());
+-#elif V8_OS_SOLARIS
++#elif V8_OS_SOLARIS || V8_OS_CERULIA
+   return static_cast<int>(pthread_self());
+ #elif V8_OS_ZOS
+   return __tcbtid();
+@@ -962,7 +965,26 @@
+ // POSIX date/time support.
+ //
+ 
+-#if !defined(V8_OS_FUCHSIA)
++#if V8_OS_CERULIA
++TimezoneCache* OS::CreateTimezoneCache() {
++  return new PosixDefaultTimezoneCache();
++}
++
++// The freestanding executable is statically linked. No shared libraries,
++// external sampling profiler, thread priorities or process accounting.
++std::vector<OS::SharedLibraryAddress> OS::GetSharedLibraryAddresses() {
++  return {};
++}
++void OS::SignalCodeMovingGC() {}
++void OS::AdjustSchedulingParams() {}
++int OS::GetUserTime(uint32_t*, uint32_t*) { return -1; }
++
++std::optional<OS::MemoryRange> OS::GetFirstFreeMemoryRangeWithin(
++    Address, Address, size_t, size_t) {
++  // No VMA enumeration; let the caller use normal OS allocation.
++  return std::nullopt;
++}
++#elif !defined(V8_OS_FUCHSIA)
+ int OS::GetUserTime(uint32_t* secs, uint32_t* usecs) {
+   struct rusage usage;
+ 
+@@ -974,8 +996,8 @@
+ #endif
+ 
+ int OS::GetPeakMemoryUsageKb() {
+-#if defined(V8_OS_FUCHSIA)
+-  // Fuchsia does not implement getrusage()
++#if defined(V8_OS_FUCHSIA) || V8_OS_CERULIA
++  // No getrusage() on these platforms.
+   return -1;
+ #elif defined(V8_OS_ZOS)
+   // TODO(v8:342445981): zos - rusage struct doesn't yet include ru_maxrss
+@@ -1034,7 +1056,12 @@
+ 
+ 
+ bool OS::Remove(const char* path) {
++#if V8_OS_CERULIA
++  errno = ENOTSUP;
++  return false;
++#else
+   return (remove(path) == 0);
++#endif
+ }
+ 
+ char OS::DirectorySeparator() { return '/'; }
+@@ -1045,7 +1072,12 @@
+ 
+ 
+ FILE* OS::OpenTemporaryFile() {
++#if V8_OS_CERULIA
++  errno = ENOTSUP;
++  return nullptr;
++#else
+   return tmpfile();
++#endif
+ }
+ 
+ const char* const OS::LogFileOpenMode = "w+";
+diff --git a/tools/metagen/compile_flags.py b/tools/metagen/compile_flags.py
+--- a/tools/metagen/compile_flags.py
++++ b/tools/metagen/compile_flags.py
+@@ -193,6 +193,12 @@
+         f.write("  mac_sdk_path = string_replace(mac_sdk_path, "
+                 f"{json.dumps(old_sdk_root)}, {json.dumps(new_sdk_root)})\n")
+         f.write("}\n")
++    # Use the same graph root as the native browser build. The default
++    # Chromium root also includes unrelated hosted tests and modules.
++    query_options = []
++    with open(os.path.join(tmp_dir, "args.gn"), encoding="utf-8") as args:
++      if any(line.strip() == 'target_os = "cerulia"' for line in args):
++        query_options = ["--root-target=//chrome:chrome", "--threads=1"]
+     open(os.path.join(tmp_dir, "build.ninja"), "w").close()
+     try:
+       # -q ("don't print output on success") keeps stdout to the JSON alone.
+@@ -201,7 +207,8 @@
+       # and the parse below fails. A gn that actually fails still reports.
+       proc = subprocess.run(
+           [
+-              gn, "desc", "-q", "--root=" + source_root, tmp_dir, target_label,
++              gn, "desc", "-q", *query_options, "--root=" + source_root,
++              tmp_dir, target_label,
+               "--format=json"
+           ],
+           cwd=source_root,
+diff --git a/tools/metagen/metagen.py b/tools/metagen/metagen.py
+--- a/tools/metagen/metagen.py
++++ b/tools/metagen/metagen.py
+@@ -269,6 +269,21 @@
+     except RuntimeError as e:
+       print(e, file=sys.stderr)
+       return 1
++    if args.flags_toolchain == "//build/toolchain/cerulia:x86":
++      # gn desc omits flags supplied by the compiler wrapper. Supply the
++      # same IA32 ABI and SDK declarations to libclang, never host libc.
++      sdk = os.environ["CERULIA_SDK"]
++      with open(os.path.join(sdk, "bin", "header-path"), encoding="utf-8") as f:
++        headers = f.read().strip()
++      raw_flags += [
++          "--target=i686-unknown-none-elf", "-ffreestanding", "-fno-pic",
++          "-fno-pie", "-fno-emulated-tls", "-ftls-model=local-exec",
++          "-D__cerulia__", "-D_GNU_SOURCE", "-nostdlibinc",
++          "-I" + os.path.join(sdk, "include")
++      ]
++      for suffix in ("x86-linux-musl", "generic-musl", "x86-linux-any",
++                     "any-linux-any"):
++        raw_flags.extend(["-isystem", os.path.join(headers, suffix)])
+     flags_source = f"build_dir={build_dir} (gn desc {flags_target})"
+   else:
+     cc_json = os.path.abspath(args.compile_commands)

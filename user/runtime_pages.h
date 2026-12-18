@@ -37,4 +37,8 @@ static inline int cerulia_pages_trim(void *base, uint32_t old_bytes, uint32_t ne
     return cerulia_call3(SYS_VM_TRIM, (uint32_t)(uintptr_t)base, old_bytes, new_bytes);
 }
 
+static inline int cerulia_pages_release_tail(void *tail, uint32_t bytes) {
+    return cerulia_call3(SYS_VM_RELEASE_TAIL, (uint32_t)(uintptr_t)tail, bytes, 0);
+}
+
 #endif

@@ -1,6 +1,7 @@
 /* Native anonymous memory. Page tables are private even for a shared
  * allocation. Sharing is inherited, never granted by a user-visible ID. */
 #include "uservm.h"
+#include "fs.h"
 #include "paging.h"
 #include "pmm.h"
 #include "mem.h"
@@ -9,12 +10,15 @@
 
 #define TABLE_PAGES 1024u
 #define REGION_SPARSE 0x80000000u
+#define REGION_FILE   0x40000000u
+#define REGION_FIXED_RO 0x20000000u
 /* x86 ignores the whole entry when P=0. These bits distinguish a truly
  * uncommitted page (entry zero) from backing hidden or staged by us. */
 #define VM_HIDDEN  0x400u
 #define VM_PENDING 0x800u
 #define VM_BACKED  (PTE_P | VM_HIDDEN | VM_PENDING)
-_Static_assert(USERVM_TABLES <= 32, "table rollback mask must cover the arena");
+_Static_assert(USERVM_END <= 0x80000000u && !(USERVM_END & 0x3fffffu),
+               "user addresses must fit signed syscall results and whole PDEs");
 
 #define SHARED_OBJECTS 128u
 static uint32_t shared_refs[SHARED_OBJECTS];
@@ -52,7 +56,7 @@ static int prepare_tables(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t pag
     uint32_t *dir = (uint32_t *)pd;
     uint32_t first = (base - USERVM_BASE) / PAGE_SIZE;
     uint32_t last = first + pages - 1;
-    uint32_t added = 0;
+    uint8_t added[USERVM_TABLES] = {0};
     for (uint32_t i = first / TABLE_PAGES; i <= last / TABLE_PAGES; ++i) {
         if (vm->pt[i]) continue;
         if (dir[USERVM_PDI + i] & PTE_P) goto fail;
@@ -60,16 +64,16 @@ static int prepare_tables(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t pag
         if (!pt) goto fail;
         memset((void *)pt, 0, PAGE_SIZE);
         vm->pt[i] = pt;
-        added |= 1u << i;
+        added[i] = 1;
     }
     /* Publish only after every required table has been allocated. */
-    for (uint32_t i = 0; i < USERVM_TABLES; ++i)
-        if (added & (1u << i))
+    for (uint32_t i = first / TABLE_PAGES; i <= last / TABLE_PAGES; ++i)
+        if (added[i])
             dir[USERVM_PDI + i] = vm->pt[i] | PTE_P | PTE_US | PTE_RW;
     return 0;
 fail:
     for (uint32_t i = 0; i < USERVM_TABLES; ++i) {
-        if (!(added & (1u << i))) continue;
+        if (!added[i]) continue;
         pmm_free_page(vm->pt[i]);
         vm->pt[i] = 0;
     }
@@ -85,10 +89,12 @@ static void set_pages(uservm_t *vm, const uservm_region_t *r, int present) {
     uint32_t first = (r->base - USERVM_BASE) / PAGE_SIZE;
     uint32_t flags = PTE_P | PTE_US |
                      ((r->flags & RUNTIME_VM_READ_ONLY) ? 0u : PTE_RW);
-    for (const pmm_frames_t *node = r->frames; node; node = node->next) {
-        for (uint32_t i = 0; i < node->count; ++i) {
+    uint32_t skip = r->first_page, remaining = r->pages;
+    for (const pmm_frames_t *node = r->frames; node && remaining; node = node->next) {
+        if (skip >= node->count) { skip -= node->count; continue; }
+        for (uint32_t i = skip; i < node->count && remaining; ++i, --remaining)
             *pte(vm, first++) = present ? node->phys[i] | flags : 0;
-        }
+        skip = 0;
     }
 }
 
@@ -144,7 +150,7 @@ int uservm_alloc(uservm_t *vm, uint32_t pd, uint32_t bytes, uint32_t flags) {
     if (!base) return -1;
     pmm_frames_t *frames = pmm_frames_alloc(pages, 0);
     if (!frames) return -1;
-    uservm_region_t entry = {base, pages, flags & RUNTIME_VM_READ_ONLY, frames, 0};
+    uservm_region_t entry = {base, pages, flags & RUNTIME_VM_READ_ONLY, frames, 0, 0};
     if (flags & RUNTIME_VM_SHARED) {
         entry.shared = shared_create();
         if (!entry.shared) { pmm_frames_release(frames); return -1; }
@@ -159,6 +165,64 @@ int uservm_alloc(uservm_t *vm, uint32_t pd, uint32_t bytes, uint32_t flags) {
     return (int)r->base;
 }
 
+int uservm_alias(uservm_t *vm, uint32_t pd, uint32_t src, uint32_t bytes, uint32_t flags) {
+    if (!bytes || ((src | bytes) & (PAGE_SIZE - 1u)) || (flags & ~RUNTIME_VM_READ_ONLY))
+        return -1;
+    for (unsigned i = 0; i < USERVM_REGIONS; ++i) {
+        const uservm_region_t *r = &vm->regions[i];
+        if (!r->shared || src < r->base) continue;
+        uint32_t off = src - r->base, size = r->pages * PAGE_SIZE;
+        if (off >= size) continue;
+        if (bytes > size - off || ((r->flags & RUNTIME_VM_READ_ONLY) && !flags)) return -1;
+        uservm_region_t *view = empty_region(vm);
+        uint32_t base = view ? find_gap(vm, pd, bytes, PAGE_SIZE, 0) : 0;
+        if (!base || prepare_tables(vm, pd, base, bytes / PAGE_SIZE)) return -1;
+        shared_hold(r->shared);
+        *view = (uservm_region_t){base, bytes / PAGE_SIZE,
+            flags ? REGION_FIXED_RO | RUNTIME_VM_READ_ONLY : 0,
+            r->frames, r->shared, r->first_page + off / PAGE_SIZE};
+        set_pages(vm, view, 1);
+        paging_switch_cr3(pd);
+        return (int)base;
+    }
+    return -1;
+}
+
+static int file_sink(void *ctx, uint32_t offset, const uint8_t *src, uint32_t size) {
+    return pmm_frames_write(ctx, offset, src, size);
+}
+
+int uservm_map_file_ro(uservm_t *vm, uint32_t pd, const char *path, uint32_t offset, uint32_t bytes) {
+    if (!bytes || bytes > USERVM_END - USERVM_BASE || (offset & (PAGE_SIZE - 1u))) return -1;
+    uint32_t pages = (bytes - 1u) / PAGE_SIZE + 1u, size;
+    uint8_t is_dir;
+    pmm_frames_t *frames = 0;
+    fs_operation_lock();
+    if (fs_stat(path, &size, &is_dir) == 0 && !is_dir && offset < size &&
+        bytes <= size - offset && fs_check_read(path) == 0) {
+        frames = pmm_frames_alloc(pages, 0);
+        if (frames && fs_read_range_into(path, offset, bytes, file_sink, frames) != (int)bytes) {
+            pmm_frames_release(frames);
+            frames = 0;
+        }
+    }
+    fs_operation_unlock();
+    if (!frames) return -1;
+
+    /* FS acquisition/IO can sleep; do not reserve a stale VM slot across it.
+     * No sleeping calls between selecting the address and publishing the PTEs. */
+    uservm_region_t *r = empty_region(vm);
+    uint32_t base = r ? find_gap(vm, pd, pages * PAGE_SIZE, PAGE_SIZE, 0) : 0;
+    if (!base || prepare_tables(vm, pd, base, pages) != 0) {
+        pmm_frames_release(frames);
+        return -1;
+    }
+    *r = (uservm_region_t){base, pages, REGION_FILE | RUNTIME_VM_READ_ONLY, frames, 0, 0};
+    set_pages(vm, r, 1);
+    paging_switch_cr3(pd);
+    return (int)base;
+}
+
 int uservm_reserve(uservm_t *vm, uint32_t pd, uint32_t bytes, uint32_t align, uint32_t exact) {
     const uint32_t span = USERVM_END - USERVM_BASE;
     if (!bytes || bytes > span || (bytes & (PAGE_SIZE - 1u)) ||
@@ -167,7 +231,7 @@ int uservm_reserve(uservm_t *vm, uint32_t pd, uint32_t bytes, uint32_t align, ui
     if (!r) return -1;
     uint32_t base = find_gap(vm, pd, bytes, align, exact);
     if (!base) return -1;
-    *r = (uservm_region_t){base, bytes / PAGE_SIZE, REGION_SPARSE, 0, 0};
+    *r = (uservm_region_t){base, bytes / PAGE_SIZE, REGION_SPARSE, 0, 0, 0};
     return (int)base;
 }
 
@@ -234,7 +298,7 @@ static int materialize(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t bytes,
         uint32_t count = need > 64u ? 64u : need;
         if (pmm_alloc_scatter(batch, count) != 0) goto rollback;
         for (uint32_t i = 0; i < count; ++i) {
-            memset((void *)batch[i], 0, PAGE_SIZE);
+            memset(pmm_pointer(batch[i]), 0, PAGE_SIZE);
             while (*pte(vm, first + cursor)) ++cursor;
             *pte(vm, first + cursor++) = batch[i] | VM_PENDING;
         }
@@ -295,12 +359,65 @@ int uservm_trim(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t old_bytes, ui
     return 0;
 }
 
+int uservm_release_tail(uservm_t *vm, uint32_t pd, uint32_t tail, uint32_t bytes,
+                        int require_unbacked) {
+    if (!bytes || ((tail | bytes) & (PAGE_SIZE - 1u)) ||
+        tail < USERVM_BASE || tail >= USERVM_END || bytes > USERVM_END - tail) return -1;
+    for (unsigned i = 0; i < USERVM_REGIONS; ++i) {
+        const uservm_region_t *r = &vm->regions[i];
+        uint32_t span = r->pages * PAGE_SIZE;
+        if (!(r->flags & REGION_SPARSE) || tail < r->base || tail + bytes != r->base + span)
+            continue;
+        return uservm_trim(vm, pd, r->base, span, tail - r->base, require_unbacked);
+    }
+    return -1;
+}
+
 int uservm_decommit(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t bytes) {
     if (!sparse_range(vm, base, bytes)) return -1;
     uint32_t pages = bytes / PAGE_SIZE;
     drop_sparse(vm, base, pages, 1);
     prune_tables(vm, pd, base, pages);
     return 0;
+}
+
+int uservm_edit(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t bytes, uint32_t op) {
+    if (op == 0 || op == RUNTIME_VM_READ_ONLY || op == RUNTIME_VM_NO_ACCESS)
+        return uservm_set_access(vm, pd, base, bytes, op);
+    if (op == RUNTIME_VM_RESET) return uservm_decommit(vm, pd, base, bytes);
+    if (op == RUNTIME_VM_UNMAP) {
+        uservm_region_t *r = region(vm, base);
+        if (r && (r->shared || (r->flags & REGION_FILE)) && bytes == r->pages * PAGE_SIZE)
+            return uservm_release(vm, pd, base);
+    }
+    if (!sparse_range(vm, base, bytes)) return -1;
+    if (op == RUNTIME_VM_DISCARD) {
+        /* No demand paging yet: keep the existing permissions and zero
+         * backed frames through the kernel alias, including hidden pages. */
+        uint32_t first = (base - USERVM_BASE) / PAGE_SIZE;
+        for (uint32_t i = 0; i < bytes / PAGE_SIZE; ++i) {
+            uint32_t *p = pte(vm, first + i);
+            if (p && (*p & VM_BACKED)) memset(pmm_pointer(*p & ~(PAGE_SIZE - 1u)), 0, PAGE_SIZE);
+        }
+        return 0;
+    }
+    if (op != RUNTIME_VM_UNMAP) return -1;
+    for (unsigned i = 0; i < USERVM_REGIONS; ++i) {
+        uservm_region_t *r = &vm->regions[i];
+        uint32_t end = r->base + r->pages * PAGE_SIZE;
+        if (!(r->flags & REGION_SPARSE) || base < r->base || base + bytes > end) continue;
+        uint32_t left = (base - r->base) / PAGE_SIZE, right = (end - base - bytes) / PAGE_SIZE;
+        /* Claim any required descriptor before touching page tables. */
+        uservm_region_t *suffix = left && right ? empty_region(vm) : r;
+        if (!suffix) return -1;
+        drop_sparse(vm, base, bytes / PAGE_SIZE, 1);
+        prune_tables(vm, pd, base, bytes / PAGE_SIZE);
+        if (left) r->pages = left;
+        else *r = (uservm_region_t){0};
+        if (right) *suffix = (uservm_region_t){base + bytes, right, REGION_SPARSE, 0, 0, 0};
+        return 0;
+    }
+    return -1;
 }
 
 int uservm_protect_range(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t bytes, uint32_t flags) {
@@ -327,6 +444,7 @@ int uservm_release(uservm_t *vm, uint32_t pd, uint32_t base) {
         set_pages(vm, r, 0);
         paging_switch_cr3(pd);  /* remove stale user access before reusing physical pages */
         release_pages(r);
+        prune_tables(vm, pd, base, r->pages);
     }
     *r = (uservm_region_t){0};
     return 0;
@@ -336,6 +454,7 @@ int uservm_protect(uservm_t *vm, uint32_t pd, uint32_t base, uint32_t flags) {
     if (flags & ~RUNTIME_VM_READ_ONLY) return -1;
     uservm_region_t *r = region(vm, base);
     if (!r || (r->flags & REGION_SPARSE)) return -1;
+    if (r->flags & (REGION_FILE | REGION_FIXED_RO)) return flags == RUNTIME_VM_READ_ONLY ? 0 : -1;
     r->flags = flags;
     set_pages(vm, r, 1);
     paging_switch_cr3(pd);
@@ -370,9 +489,9 @@ int uservm_clone(const uservm_t *src, uservm_t *dst, uint32_t child_pd) {
                 if (!(entry & (PTE_P | VM_HIDDEN))) continue;
                 if (!dst->pt[(first + j) / TABLE_PAGES] &&
                     prepare_tables(dst, child_pd, r->base + j * PAGE_SIZE, 1) != 0) goto fail;
-                uint32_t phys = pmm_alloc_page();
-                if (!phys) goto fail;
-                memcpy((void *)phys, (const void *)(entry & ~(PAGE_SIZE - 1u)), PAGE_SIZE);
+                uint32_t phys;
+                if (pmm_alloc_scatter(&phys, 1) != 0) goto fail;
+                memcpy(pmm_pointer(phys), pmm_pointer(entry & ~(PAGE_SIZE - 1u)), PAGE_SIZE);
                 *pte(dst, first + j) = phys | (entry & (PTE_P | PTE_US | PTE_RW | VM_HIDDEN));
             }
             continue;
@@ -407,7 +526,7 @@ uint32_t uservm_wait_word(const uservm_t *vm, uint32_t address, int allow_privat
             uint32_t entry = table ? table[page % TABLE_PAGES] : 0;
             return (entry & PTE_P) ? (entry & ~(PAGE_SIZE - 1u)) + (off % PAGE_SIZE) : 0;
         }
-        uint32_t index = off / PAGE_SIZE;
+        uint32_t index = r->first_page + off / PAGE_SIZE;
         for (const pmm_frames_t *node = r->frames; node; node = node->next) {
             if (index < node->count)
                 return node->phys[index] + (off % PAGE_SIZE);
