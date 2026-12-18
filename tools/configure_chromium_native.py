@@ -118,7 +118,8 @@ def prepare(src, action):
     saved = out / "cerulia-ozone.patch"
     browser = (PORT / "browser.gn.patch").read_bytes()
     rust = (PORT / "rust-toolchain.gn.patch").read_bytes()
-    if action == "apply":
+    pristine = action == "apply" or (action == "check" and not saved.exists())
+    if pristine:
         if saved.exists():
             raise ValueError(f"Already prepared: {saved}; use gen or restore")
         inputs(src, browser, rust)
@@ -132,9 +133,12 @@ def prepare(src, action):
             patch = PORT / (Path(subdir).name + ".gn.patch")
             patches.append((src / subdir, patch.read_bytes()))
     patches.append((src, overlay))
-    reverse = action != "apply"
+    reverse = not pristine
     for root, patch in patches:
         git_apply(root, patch, reverse, check=True)
+    if action == "check":
+        print("pristine" if pristine else "prepared")
+        return
     if action == "gen":
         generate(src, out)
         return
@@ -186,7 +190,7 @@ def generate(src, out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("apply", "gen", "restore"))
+    parser.add_argument("action", choices=("check", "apply", "gen", "restore"))
     parser.add_argument("src", type=Path, help="dedicated Chromium src directory")
     args = parser.parse_args()
     try:
