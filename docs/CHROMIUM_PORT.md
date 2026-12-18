@@ -33,7 +33,7 @@ bash tools/build_chromium_wsl.sh check /mnt/d/MyOS/src
 bash tools/build_chromium_wsl.sh build /mnt/d/MyOS/src
 ```
 
-如果检查确认固定版本源码已备齐，但没有 Cerulia 构建图，改用 `prepare-build`。它仅允许已匹配补丁或原始固定版本，拒绝覆盖不同的 `args.gn`，不替你拉取 Chromium。用拥有源码目录的普通用户运行，不要用 root。日志在 `temp/chromium/wsl/`；成功打包后仍须在 QEMU 的 CeruliaOS 客体中验证 Blink、V8 和窗口。
+如果检查确认固定版本源码已备齐，但没有 Cerulia 构建图，改用 `prepare-build`。它仅允许已匹配补丁或原始固定版本，拒绝覆盖不同的 `args.gn`，不替你拉取 Chromium。优先用拥有源码目录的普通用户。若 WSL 只使用 root，可在确认源码和构建工具可信的前提下，为单次编译命令加前缀 `CERULIA_ALLOW_ROOT=1`；脚本不会改用户、权限或 SSH 配置。日志在 `temp/chromium/wsl/`；成功打包后仍须在 QEMU 的 CeruliaOS 客体中验证 Blink、V8 和窗口。
 
 在 Linux / WSL 使用独立的 Chromium `82bd795da61f0e080e53c38503a3a74e0857fc86` 工作副本（LF），按其 DEPS 备好源码、CPython、Node、Clang、Rust 及 Linux 主机工具的 x86/x64 sysroot。需要 GN、Ninja、pkg-config、NASM、GCC multilib 和 Zig 0.15.1。Dawn 生成器还需要主机 Go（本地验证使用 Go 1.26，可执行文件在 `tools/golang/linux-amd64/bin/go`）。离线构建可设置 `GOPROXY=off GOTOOLCHAIN=local`，需提前备好依赖。
 

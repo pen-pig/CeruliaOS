@@ -35,7 +35,10 @@ if [[ "$mode" == check ]]; then
 fi
 # Never start two builds through this launcher in the same output directory.
 command -v flock >/dev/null || die 'missing flock (util-linux)'
-[[ $(id -u) != 0 ]] || die 'run as the normal owner of this checkout, not root'
+if [[ $(id -u) == 0 ]]; then
+  [[ ${CERULIA_ALLOW_ROOT:-0} == 1 ]] || die 'use a normal user, or explicitly set CERULIA_ALLOW_ROOT=1 for a trusted local checkout'
+  printf '%s\n' 'Warning: build tools run as root; only build a trusted checkout.' >&2
+fi
 mkdir -p -- "$out"
 exec 9>"$out/.cerulia-build.lock"
 flock -n 9 || die 'another Cerulia build already holds the lock'
