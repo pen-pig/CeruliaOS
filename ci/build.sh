@@ -24,11 +24,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-CC="${CC:-gcc}"
-LD="${LD:-ld}"
-ASM="${ASM:-nasm}"
-PYTHON="${PYTHON:-python3}"
-ZIG="${ZIG:-zig}"
+CC="${EZOS_CC:-${CC:-gcc}}"
+LD="${EZOS_LD:-${LD:-ld}}"
+ASM="${EZOS_NASM:-${ASM:-nasm}}"
+PYTHON="${EZOS_PYTHON:-${PYTHON:-python3}}"
+ZIG="${EZOS_ZIG:-${ZIG:-zig}}"
+CARGO="${EZOS_CARGO:-${CARGO:-cargo}}"
 
 ann_err()  { echo "::error::$1"  >&2; }
 ann_note() { echo "::notice::$1" >&2; }
@@ -47,6 +48,18 @@ trap 'st=$?; \
       echo "[ci] FAILED at line $LINENO (exit $st)" >&2; \
       ann_err "[ci] build.sh failed at line $LINENO (exit $st)"' ERR
 
+# Report all absent executables before rustup or any compiler runs.
+missing=()
+for tool in "$PYTHON" "$CC" "$LD" "$ASM" rustc "$CARGO" "$ZIG"; do
+    if ! command -v -- "$tool" >/dev/null 2>&1; then
+        missing+=("$tool")
+    fi
+done
+if (( ${#missing[@]} )); then
+    ann_err "Missing build tools: ${missing[*]} (see README.md)"
+    exit 127
+fi
+
 # Resolve the shared Ninja graph instead of inferring which C files to link
 # from the contents of kernel/ (e.g. the legacy generated font table).
 SOURCES="$("$PYTHON" tools/check_build_inputs.py --kernel-sources)"
@@ -56,7 +69,7 @@ mapfile -t LINK_OBJS <<< "$LINK_INPUTS"
 # 工具链体检：CI 上装的和开发机上用的必须是同一套（stable + rust-src），
 # 否则就是"本地绿、CI 红"的经典死循环。版本打到注解里，方便远程核对。
 rustc_v="$(cd rust/ezos_rs && rustc --version)"
-cargo_v="$(cd rust/ezos_rs && cargo --version)"
+cargo_v="$(cd rust/ezos_rs && "$CARGO" --version)"
 zig_v="$("$ZIG" version 2>/dev/null | head -1 || echo 'zig: MISSING')"
 echo "[ci] rustc  : $rustc_v"
 echo "[ci] cargo  : $cargo_v"
@@ -159,7 +172,7 @@ RUST_LIB="rust/ezos_rs/target/i686-ezos/release/libezos_rs.a"
 ZIG_OBJ="rust/ezos_zig/ezos_zig.o"
 
 echo "[ci] CARGO libezos_rs.a"
-if ! ( cd rust/ezos_rs && RUSTC_BOOTSTRAP=1 cargo build --locked --release \
+if ! ( cd rust/ezos_rs && RUSTC_BOOTSTRAP=1 "$CARGO" build --locked --release \
         -Z build-std=core,compiler_builtins -Zjson-target-spec \
         --target ../i686-ezos.json ) > ci-cargo.log 2>&1; then
     echo "[ci] FATAL: cargo build failed, tail:" >&2

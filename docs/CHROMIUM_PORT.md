@@ -9,6 +9,19 @@
 - 在 CeruliaOS 桌面双击 **Chromium**：管理员从挂载数据卷的 `/CHROMIUM.ELF` 启动；普通用户从自己的主目录启动同名文件，不会回退到管理员文件。须由用户安装可信的 Cerulia/i386 静态 ELF。目前系统镜像不包含 Chromium 可执行文件；未安装或装载失败时会显示提示，不会启动内置 Browser 作为替代。
 - CI 的 `chromium` job 复用主构建已校验的 BIOS/USB 镜像，单独构建 Skia skcms 和 V8 两个适配探针，并测试桌面快捷方式。产物 `chromium-port-components` 不是完整 Chromium，也不能重命名为 `CHROMIUM.ELF` 当浏览器用。系统发布只依赖主构建。
 
+### 单独验证 Chromium 事件循环
+
+在 Linux 上准备好系统镜像、Zig 0.15.1 和 QEMU 后，可以独立验证 `poll`、`epoll` 和 `eventfd`。该测试直接链接移植层和 Cerulia C 运行库，无需下载 Chromium 源码。
+
+```sh
+mkdir -p temp/chromium/stdlib
+python3 tools/build_guest_libc.py --out temp/chromium/stdlib/libcerulia_c.a
+python3 tools/build_chromium_port.py --guest-libc temp/chromium/stdlib/libcerulia_c.a
+python3 tests/test_libcxx_threads.py --poll --elf temp/chromium/bin/POLL.ELF --image os-image.bin --logs temp/chromium/poll
+```
+
+设置 `EZOS_OVMF_X64` 指向 x64 OVMF 固件，给最后一条命令加上 `--usb-image usb-image.bin` 可同时测试 UEFI。每条启动路径运行三次，核对超时、工作线程唤醒、重复查询、一次性事件重新启用、关闭后清理和物理页回收。当前仅支持进程内事件描述符，套接字与管道仍缺少内核就绪通知。
+
 ### build_and_test 的原生 Chromium 入口
 
 将 **Cerulia 原生 GN 输出目录**设为 `EZOS_CHROMIUM_OUT`。它须含 `build.ninja`，并在 `args.gn` 明确设置 `target_os = "cerulia"`、`target_cpu = "x86"`、`is_component_build = false`。固定版本的 `//chrome:chrome` 已能为这一目标生成构建图；这不代表浏览器已经完成链接或能启动。

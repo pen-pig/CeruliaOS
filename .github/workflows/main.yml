@@ -44,7 +44,9 @@ jobs:
           } 2>&1 | tee ci-inputs.log
 
       - name: Check build preflight
-        run: python3 tests/test_build_inputs.py
+        run: |
+          python3 tests/test_build_inputs.py
+          python3 tests/test_linux_build.py
 
       - name: Install toolchain
         run: |
@@ -257,7 +259,7 @@ jobs:
       - name: Build native Skia skcms and V8 platform components
         run: |
           mkdir -p temp/chromium
-          python3 -u tools/build_chromium_port.py 2>&1 | tee temp/chromium/build.log
+          python3 -u tools/build_chromium_port.py --guest-libc temp/chromium/stdlib/libcerulia_c.a 2>&1 | tee temp/chromium/build.log
 
       - name: Test native Skia component in BIOS and UEFI
         run: |
@@ -265,8 +267,13 @@ jobs:
             if [[ -r "$fw" ]]; then export EZOS_OVMF_X64="$fw"; break; fi
           done
           test -n "${EZOS_OVMF_X64:-}"
+          echo "EZOS_OVMF_X64=$EZOS_OVMF_X64" >> "$GITHUB_ENV"
           mkdir -p temp/chromium/skcms
           python3 -u tests/test_chromium_skcms.py --elf temp/chromium/bin/SKCMS.ELF --image os-image.bin --usb-image usb-image.bin --artifacts temp/chromium/skcms 2>&1 | tee temp/chromium/skcms/qemu.log
+
+      - name: Test Chromium poll and epoll wakeups
+        run: |
+          python3 -u tests/test_libcxx_threads.py --poll --elf temp/chromium/bin/POLL.ELF --image os-image.bin --usb-image usb-image.bin --logs temp/chromium/poll
 
       - name: Test native V8 page allocator and cooperative platform
         run: |

@@ -243,6 +243,14 @@ static int ready(descriptor *d) {
     return (d->counter ? POLLIN : 0) | (d->counter < UINT64_MAX - 1 ? POLLOUT : 0);
 }
 
+// Called under gate. Only eventfds can be registered, so this scan is
+// nonrecursive. A poll must not rotate watches or disarm EPOLLONESHOT.
+static int queue_ready(const descriptor *q) {
+    for (const watch *w = q->head; w; w = w->next)
+        if (w->interest.events & ready(w->source)) return POLLIN;
+    return 0;
+}
+
 static int collect(descriptor *q, struct epoll_event *out, int limit) {
     int count = 0;
     watch **link = &q->head;
@@ -290,7 +298,7 @@ static int wait_events(int epfd, struct epoll_event *out, int limit,
                 if (p->fd < 0) continue;
                 descriptor *d = lookup(p->fd);
                 if (!d) p->revents = POLLNVAL;
-                else if (d->is_queue) return finish(-1, EOPNOTSUPP);
+                else if (d->is_queue) p->revents = p->events & queue_ready(d);
                 else p->revents = p->events & ready(d);
                 count += p->revents != 0;
             }

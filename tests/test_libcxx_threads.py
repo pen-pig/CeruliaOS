@@ -14,6 +14,7 @@ from ezos_env import ovmf_x64_fd
 def run(elf, image, logs, uefi, kind, baseline, snapshot=None, icu_data=None):
     program, success = {
         "libcxx": ("STDTHRD.ELF", "NATIVE LIBCXX THREADS PASS"),
+        "poll": ("POLL.ELF", "CERULIA POLL PASS"),
         "events": ("EVENTS.ELF", "CERULIA PUMP EVENTS PASS"),
         "v8": ("V8SYNC.ELF", "NATIVE V8 LIBBASE SYNC PASS"),
         "v8-thread": ("V8THRD.ELF", "NATIVE V8 THREAD PLATFORM PASS"),
@@ -117,6 +118,7 @@ def main():
     p.add_argument("--usb-image", type=Path)
     p.add_argument("--logs", type=Path, required=True)
     kind = p.add_mutually_exclusive_group()
+    kind.add_argument("--poll", action="store_true", help="check poll on eventfd-backed epoll queues")
     kind.add_argument("--events", action="store_true", help="check Chromium pump wakeups in the guest")
     kind.add_argument("--v8", action="store_true", help="run the pinned V8 libbase synchronization ELF")
     kind.add_argument("--v8-thread", action="store_true", help="run V8's native Thread/Semaphore/stack probe")
@@ -130,6 +132,8 @@ def main():
         p.error("--icu-data requires --events")
     a.logs.mkdir(parents=True, exist_ok=True)
     target = "v8-startup" if a.v8_startup else "v8-thread" if a.v8_thread else "v8" if a.v8 else "libcxx"
+    if a.poll:
+        target = "poll"
     if a.events:
         target = "events"
     if a.v8_shell:

@@ -16,7 +16,7 @@ fi
 case "$mode" in
     clean)
         rm -f boot/boot.bin boot/stage2.bin boot/kernel_entry.o boot/task_switch.o \
-              kernel/*.o kernel_raw.bin kernel.bin os-image.bin
+              boot/mbr_usb.bin kernel/*.o kernel_raw.bin kernel.bin os-image.bin usb-image.bin
         exit 0
         ;;
     run|build-only|no-run|chromium) ;;

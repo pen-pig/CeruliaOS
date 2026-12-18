@@ -26,7 +26,7 @@ def zig_tool(name):
     return zig
 
 
-def build_port(zig, output):
+def build_port(zig, output, guest_libc=None):
     libcxx = Path(os.environ.get("ZIG_LIB_DIR", zig.parent / "lib")) / "libcxx"
     memory = libcxx / "src/memory.cpp"
     if not memory.is_file() or not (libcxx / "include/__config").is_file():
@@ -50,12 +50,17 @@ def build_port(zig, output):
         ("V8PLAT.ELF", [port / "page_allocator.cpp", port / "cooperative_platform.cpp",
                         memory, tests / "v8_platform_probe.cpp"], v8_flags),
     )
+    if guest_libc:
+        adapter = ROOT / "user/chromium_port"
+        targets += (("POLL.ELF", [tests / "chromium_poll.c", adapter / "native_events.c",
+                                  adapter / "native_assets.c"], ()),)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="port-", dir=output.parent) as scratch:
         work = Path(scratch)
         for name, sources, flags in targets:
             print(f"[Chromium port] Building {name}", flush=True)
-            elf = build(sources, work / name, work / ("obj-" + name), zig=zig, cxx_flags=flags)
+            elf = build(sources, work / name, work / ("obj-" + name), zig=zig, cxx_flags=flags,
+                        archives=[guest_libc] if name == "POLL.ELF" else [])
             skcms.verify_native(elf)
         for name, _, _ in targets:
             (work / name).replace(output / name)
@@ -67,9 +72,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zig", help="path to official Zig 0.15.1")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "temp/chromium/bin")
+    parser.add_argument("--guest-libc", type=Path, help="also build the event probe with the Cerulia C archive")
     args = parser.parse_args()
     try:
-        build_port(zig_tool(args.zig), args.out_dir.resolve())
+        build_port(zig_tool(args.zig), args.out_dir.resolve(), args.guest_libc)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"[Chromium port] {exc}", file=sys.stderr)
         return 1

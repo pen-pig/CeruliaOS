@@ -20,7 +20,7 @@ IMAGE = "os-image.bin"
 KERNEL = "kernel_raw.bin"
 RELEASE_INPUTS = (
     ".github/workflows/main.yml", ".gitattributes", ".githooks/pre-commit", ".githooks/pre-push",
-    "tools/check_build_inputs.py", "tests/test_build_inputs.py",
+    "tools/check_build_inputs.py", "tests/test_build_inputs.py", "tests/test_linux_build.py",
     "ci/build.sh", "ci/install_zig.sh", "ci/smoke.sh", "ci/smoke_guest.py", "tests/test_image.py",
     "tests/test_runtime_fpu.py", "tests/runtime_fpu_probe.asm", "tests/runtime_vm_probe.asm",
     "tests/runtime_ipc_probe.asm", "tests/runtime_thread_probe.asm",
@@ -61,7 +61,7 @@ RELEASE_INPUTS = (
     "user/chromium_port/v8.gn.patch",
     "user/chromium_port/webrtc.gn.patch", "user/chromium_port/angle.gn.patch",
     "user/chromium_port/rust-toolchain.gn.patch", "user/chromium_port/native_clock.c",
-    "user/chromium_port/native_events.c", "tests/chromium_events.cpp",
+    "user/chromium_port/native_events.c", "tests/chromium_events.cpp", "tests/chromium_poll.c",
     "user/chromium_port/native_sync.c", "user/chromium_port/native_vm.c",
     "user/chromium_port/native_process.c",
     "user/chromium_port/native_assets.c", "user/chromium_port/native_assets.h",

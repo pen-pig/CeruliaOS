@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 // Immutable Chromium startup resources (ICU, locale packs and V8 data).
 // The kernel's normal writable file descriptors buffer small files on its
 // heap. These snapshots instead use scattered PMM frames, and are accessible

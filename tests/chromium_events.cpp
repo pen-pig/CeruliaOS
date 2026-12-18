@@ -373,6 +373,8 @@ extern "C" int main(int, char**, char**) {
     CHECK(epoll_ctl(q, EPOLL_CTL_ADD, wake, &interest) < 0 && errno == EEXIST);
     uint64_t value = 0;
     CHECK(read(wake, &value, 8) == -1 && errno == EAGAIN);
+    pollfd queue_fd{q, POLLIN | POLLOUT, 0};
+    CHECK(poll(&queue_fd, 1, 0) == 0 && !queue_fd.revents);
     auto start = std::chrono::steady_clock::now();
     CHECK(epoll_wait(q, &out, 1, 20) == 0);
     CHECK(std::chrono::steady_clock::now() - start >= 20ms);
@@ -393,8 +395,14 @@ extern "C" int main(int, char**, char**) {
     CHECK(read(wake, &value, 8) == 8 && value == 1);
     pollfd pfds[] = {{wake, POLLIN, 0}, {-1, POLLIN, 0}};
     std::thread b(notify);
-    n = poll(pfds, 2, 5000);
+    n = poll(&queue_fd, 1, 5000);
     b.join();
+    CHECK(n == 1 && queue_fd.revents == POLLIN);
+    CHECK(read(wake, &value, 8) == 8 && value == 1);
+    CHECK(poll(&queue_fd, 1, 0) == 0);
+    std::thread c(notify);
+    n = poll(pfds, 2, 5000);
+    c.join();
     CHECK(n == 1 && pfds[0].revents == POLLIN && !pfds[1].revents);
     interest.data.ptr = &other;
     CHECK(epoll_ctl(q, EPOLL_CTL_ADD, other, &interest) == 0);
@@ -406,7 +414,10 @@ extern "C" int main(int, char**, char**) {
     interest.data.u64 = 0x123456789abcdef0ULL;
     for (int i = 0; i < 2; ++i) {
         CHECK(epoll_ctl(q, EPOLL_CTL_MOD, wake, &interest) == 0);
+        CHECK(poll(&queue_fd, 1, 0) == 1 && queue_fd.revents == POLLIN);
+        CHECK(poll(&queue_fd, 1, 0) == 1 && queue_fd.revents == POLLIN);
         CHECK(epoll_wait(q, &out, 1, 0) == 1 && out.data.u64 == interest.data.u64);
+        CHECK(poll(&queue_fd, 1, 0) == 0 && !queue_fd.revents);
         CHECK(epoll_wait(q, &out, 1, 0) == 0);
     }
     CHECK(epoll_ctl(q, EPOLL_CTL_DEL, wake, nullptr) == 0);
