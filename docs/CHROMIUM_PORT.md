@@ -26,6 +26,15 @@ python3 tests/test_libcxx_threads.py --poll --elf temp/chromium/bin/POLL.ELF --i
 
 将 **Cerulia 原生 GN 输出目录**设为 `EZOS_CHROMIUM_OUT`。它须含 `build.ninja`，并在 `args.gn` 明确设置 `target_os = "cerulia"`、`target_cpu = "x86"`、`is_component_build = false`。固定版本的 `//chrome:chrome` 已能为这一目标生成构建图；这不代表浏览器已经完成链接或能启动。
 
+WSL 上可用同一个入口先检查、再从现有输出续编译。以下命令均从 **CeruliaOS 仓库**运行；第二个参数是独立的 Chromium 源码目录，不是 CeruliaOS 仓库。
+
+```sh
+bash tools/build_chromium_wsl.sh check /mnt/d/MyOS/src
+bash tools/build_chromium_wsl.sh build /mnt/d/MyOS/src
+```
+
+如果检查确认固定版本源码已备齐，但没有 Cerulia 构建图，改用 `prepare-build`。它仅允许已匹配补丁或原始固定版本，拒绝覆盖不同的 `args.gn`，不替你拉取 Chromium。用拥有源码目录的普通用户运行，不要用 root。日志在 `temp/chromium/wsl/`；成功打包后仍须在 QEMU 的 CeruliaOS 客体中验证 Blink、V8 和窗口。
+
 在 Linux / WSL 使用独立的 Chromium `82bd795da61f0e080e53c38503a3a74e0857fc86` 工作副本（LF），按其 DEPS 备好源码、CPython、Node、Clang、Rust 及 Linux 主机工具的 x86/x64 sysroot。需要 GN、Ninja、pkg-config、NASM、GCC multilib 和 Zig 0.15.1。Dawn 生成器还需要主机 Go（本地验证使用 Go 1.26，可执行文件在 `tools/golang/linux-amd64/bin/go`）。离线构建可设置 `GOPROXY=off GOTOOLCHAIN=local`，需提前备好依赖。
 
 不要把工作副本里的 Rust 工具链、V8、ANGLE、Dawn、Perfetto、FFmpeg、WebRTC 链接到其他项目共用的可写目录，补丁会改这些依赖的源码。V8 使用该版本 DEPS 固定的 `9172040972f8859c52faca4cad2c0eb54fb673c9`，不使用独立壳的对象。`third_party/skia` 应使用真正的子目录，否则上游相对路径可能找不到 `skia/config/SkUserConfig.h`。以下命令从 CeruliaOS 仓库根目录运行，不自动下载依赖。
@@ -41,6 +50,8 @@ nice -n 15 ionice -c 3 taskset -c 0 bash tools/build_chromium_sdk.sh \
 taskset -c 0 python3 tools/configure_chromium_native.py gen "$CHROMIUM_SRC"
 taskset -c 0 python3 tools/build_chromium_native.py --require
 ```
+
+如果接手已有的远程 GN 输出目录，先运行 `python3 tools/build_chromium_native.py --dry-run --build-dir "$EZOS_CHROMIUM_OUT"`。它只检查配置并运行 Ninja 预演，不编译、打包或启动客体；不能替代真实构建。
 
 只在首次准备源码时执行 `apply`。它校验版本和补丁原文件，生成并保留 Ozone 补丁。要撤销，先停下构建，保留 `out/Cerulia/cerulia-ozone.patch`，执行 `python3 tools/configure_chromium_native.py restore "$CHROMIUM_SRC"`。该命令不删除 SDK 或构建缓存。Linux GN 输出应使用 Linux Ninja，不能直接交给 Windows Ninja。三参数 SDK 模式使用 Chromium 配套 Clang 和 `std::__Cr`，不混用独立组件测试的 Zig libc++ 二进制。目标使用静态 CRT，Linux 只运行构建工具；Rust 的随机数后端暂需 RDRAND，不支持时会失败，不使用时间戳替代熵。
 

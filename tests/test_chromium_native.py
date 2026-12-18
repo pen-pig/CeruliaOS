@@ -13,6 +13,7 @@ from ref_exfat import Exfat
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 import build_chromium_native as native
+import configure_chromium_native as configure
 
 
 CONFIG = 'target_os = "cerulia"\ntarget_cpu = "x86"\nis_component_build = false\n'
@@ -50,6 +51,40 @@ class ChromiumBuildTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "positive integer"):
                     native.build_command("out/Cerulia", "ninja")
             self.assertEqual(run.call_count, 2)
+
+    def test_dry_run_checks_graph_without_packaging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "args.gn").write_text(CONFIG, encoding="ascii")
+            (d / "build.ninja").touch()
+            argv = ["build_chromium_native", "--build-dir", str(d), "--ninja", "ninja",
+                    "--dry-run", "--out-dir", str(d / "package")]
+            with patch.object(sys, "argv", argv), patch.object(native.subprocess, "run") as run:
+                self.assertEqual(native.main(), 0)
+                self.assertEqual(run.call_args.args[0][-2:], ["-n", "chrome"])
+                self.assertFalse((d / "package").exists())
+
+    def test_checkout_check_never_applies_or_generates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            cases = [(False, False), (True, True)]
+            for prepared, reverse in cases:
+                marker = src / "out/Cerulia/cerulia-ozone.patch"
+                if prepared:
+                    marker.parent.mkdir(parents=True)
+                    marker.write_bytes(b"saved patch")
+                with patch.object(configure, "check_revision"), patch.object(configure, "inputs"), \
+                     patch.object(configure.ozone, "read_inputs"), \
+                     patch.object(configure.ozone, "make_changes"), \
+                     patch.object(configure.ozone, "make_diff", return_value="fixture patch"), \
+                     patch.object(configure, "git_apply") as apply, \
+                     patch.object(configure, "generate") as generate:
+                    configure.prepare(src, "check")
+                    self.assertTrue(apply.call_args_list)
+                    self.assertTrue(all(c.args[2] == reverse and c.kwargs == {"check": True}
+                                        for c in apply.call_args_list))
+                    generate.assert_not_called()
+                self.assertEqual(marker.exists(), prepared)
 
     def test_elf_fails_closed(self):
         native.verify_chromium(make_elf())

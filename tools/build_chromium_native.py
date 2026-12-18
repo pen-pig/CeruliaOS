@@ -111,11 +111,14 @@ def verify_config(out):
             raise ValueError(f"native args.gn must explicitly set {name} = {value}")
 
 
-def build_command(build_dir, ninja):
+def build_command(build_dir, ninja, *, dry_run=False):
     jobs = os.environ.get("EZOS_CHROMIUM_JOBS", "1")
     if not re.fullmatch(r"[1-9][0-9]*", jobs):
         raise ValueError("EZOS_CHROMIUM_JOBS must be a positive integer")
-    cmd = [str(ninja), "-C", str(build_dir), f"-j{jobs}", "chrome"]
+    cmd = [str(ninja), "-C", str(build_dir), f"-j{jobs}"]
+    if dry_run:
+        cmd.append("-n")
+    cmd.append("chrome")
     options = {}
     if os.name == "nt":
         options["creationflags"] = subprocess.BELOW_NORMAL_PRIORITY_CLASS
@@ -213,12 +216,14 @@ def main():
     p.add_argument("--binary", default=os.environ.get("EZOS_CHROMIUM_ELF") or "chrome")
     p.add_argument("--ninja", default=os.environ.get("EZOS_CHROMIUM_NINJA"))
     p.add_argument("--require", action="store_true")
-    p.add_argument("--run", action="store_true", help="boot the verified package in a disposable QEMU overlay")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--run", action="store_true", help="boot the verified package in a disposable QEMU overlay")
+    mode.add_argument("--dry-run", action="store_true", help="check the configured Ninja graph without compiling or packaging")
     p.add_argument("--image", type=Path, default=ROOT / "os-image.bin")
     args = p.parse_args()
     if args.build_dir is None:
         message = "[Chromium native] No Cerulia GN build configured (EZOS_CHROMIUM_OUT); no browser built."
-        if args.require or args.run:
+        if args.require or args.run or args.dry_run:
             p.exit(1, message + "\n")
         print(message, flush=True)
         return 0
@@ -232,7 +237,10 @@ def main():
                                else shutil.which("ninja"))
         if not ninja:
             raise ValueError("native Chromium requires Ninja")
-        build_command(build_dir, ninja)
+        build_command(build_dir, ninja, dry_run=args.dry_run)
+        if args.dry_run:
+            print("[Chromium native] Ninja dry-run passed; no browser built or packaged.", flush=True)
+            return 0
         verify_config(build_dir)
         package(build_dir, output, args.binary)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
