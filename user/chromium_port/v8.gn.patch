@@ -219,3 +219,15 @@ diff --git a/tools/metagen/metagen.py b/tools/metagen/metagen.py
      flags_source = f"build_dir={build_dir} (gn desc {flags_target})"
    else:
      cc_json = os.path.abspath(args.compile_commands)
+diff --git a/src/wasm/std-object-sizes.h b/src/wasm/std-object-sizes.h
+--- a/src/wasm/std-object-sizes.h
++++ b/src/wasm/std-object-sizes.h
+@@ -68,7 +68,7 @@
+ // When one of these checks fails, that probably means you've added fields to
+ // a class guarded by it. Update the respective EstimateCurrentMemoryConsumption
+ // function accordingly, and then update the check's expected size.
+-#if V8_TARGET_ARCH_X64 && defined(__clang__) && V8_TARGET_OS_LINUX &&          \
++#if V8_TARGET_ARCH_X64 && defined(__clang__) && defined(V8_TARGET_OS_LINUX) &&          \
+     !V8_USE_ADDRESS_SANITIZER && !V8_USE_MEMORY_SANITIZER && defined(DEBUG) && \
+     V8_COMPRESS_POINTERS && !defined(V8_GC_MOLE) && defined(_LIBCPP_VERSION)
+ #define UPDATE_WHEN_CLASS_CHANGES(classname, size)                       \

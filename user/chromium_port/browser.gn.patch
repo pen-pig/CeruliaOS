@@ -200,6 +200,180 @@ index 486f8f9..c46d78a 100644
  }
  
  }  // namespace base
+diff --git a/base/files/file.rs b/base/files/file.rs
+index 9a9c064..3f2fc24 100644
+--- a/base/files/file.rs
++++ b/base/files/file.rs
+@@ -8,6 +8,35 @@
+ //! development and may be replaced with `std::fs::File` in the future.
+ 
+ use std::fmt;
++
++// The bare target has no std::os::fd. Keep the same ownership transfer as
++// OwnedFd without pulling in a Linux syscall layer.
++#[cfg(target_os = "cerulia")]
++pub struct OwnedPlatformFile(i32);
++
++#[cfg(target_os = "cerulia")]
++impl OwnedPlatformFile {
++    /// # Safety
++    /// The caller transfers sole ownership of a valid guest descriptor.
++    pub unsafe fn from_raw_fd(fd: i32) -> Self {
++        assert!(fd >= 0);
++        Self(fd)
++    }
++    pub fn into_raw_fd(self) -> i32 {
++        std::mem::ManuallyDrop::new(self).0
++    }
++}
++
++#[cfg(target_os = "cerulia")]
++impl Drop for OwnedPlatformFile {
++    fn drop(&mut self) {
++        unsafe extern "C" {
++            fn close(fd: i32) -> i32;
++        }
++        // SAFETY: this object still owns the descriptor.
++        unsafe { close(self.0) };
++    }
++}
+ #[cfg(target_family = "unix")]
+ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd as OwnedPlatformFile};
+ #[cfg(target_family = "windows")]
+@@ -30,17 +59,17 @@ pub mod ffi {
+         /// # Safety
+         /// `fd` must be an open file descriptor that the caller owns. Ownership
+         /// is transferred to the returned `File`.
+-        #[cfg(target_family = "unix")]
++        #[cfg(not(target_os = "windows"))]
+         unsafe fn CreateFileFromRawFd(fd: i32) -> UniquePtr<File>;
+-        #[cfg(target_family = "unix")]
++        #[cfg(not(target_os = "windows"))]
+         fn TakeRawFd(file: Pin<&mut File>) -> i32;
+ 
+         /// # Safety
+         /// `handle` must be an open `HANDLE` that the caller owns. Ownership is
+         /// transferred to the returned `File`.
+-        #[cfg(target_family = "windows")]
++        #[cfg(target_os = "windows")]
+         unsafe fn CreateFileFromRawHandle(handle: usize) -> UniquePtr<File>;
+-        #[cfg(target_family = "windows")]
++        #[cfg(target_os = "windows")]
+         fn TakeRawHandle(file: Pin<&mut File>) -> usize;
+ 
+         #[rust_name = "is_valid"]
+@@ -100,7 +129,7 @@ impl From<OwnedPlatformFile> for File {
+     fn from(handle: OwnedPlatformFile) -> Self {
+         // SAFETY: `handle` is an `OwnedPlatformFile`, so the raw handle is
+         // open and owned, and `into_raw_*` relinquishes that ownership to C++.
+-        #[cfg(target_family = "unix")]
++        #[cfg(any(target_family = "unix", target_os = "cerulia"))]
+         let file = unsafe { ffi::CreateFileFromRawFd(handle.into_raw_fd()) };
+         // SAFETY: As above.
+         #[cfg(target_family = "windows")]
+@@ -119,7 +148,7 @@ impl TryFrom<File> for OwnedPlatformFile {
+         assert!(!file.inner().is_async(), "Async base::File is not supported in Rust");
+         // SAFETY: `file.is_valid()` was true, so `TakePlatformFile()` returned
+         // a valid owned OS handle and relinquished C++ ownership.
+-        #[cfg(target_family = "unix")]
++        #[cfg(any(target_family = "unix", target_os = "cerulia"))]
+         let handle = unsafe { OwnedPlatformFile::from_raw_fd(ffi::TakeRawFd(file.file.pin_mut())) };
+         // SAFETY: As above.
+         #[cfg(target_family = "windows")]
+diff --git a/base/files/file_path.rs b/base/files/file_path.rs
+index fa8bdb8..5b5f49c 100644
+--- a/base/files/file_path.rs
++++ b/base/files/file_path.rs
+@@ -15,14 +15,14 @@ pub mod ffi {
+         #[namespace = "base"]
+         pub type FilePath;
+ 
+-        #[cfg(target_family = "unix")]
++        #[cfg(not(target_os = "windows"))]
+         fn CreateFilePathFromBytes(bytes: &[u8]) -> UniquePtr<FilePath>;
+-        #[cfg(target_family = "unix")]
++        #[cfg(not(target_os = "windows"))]
+         fn FilePathToBytes(path: &FilePath) -> &[u8];
+ 
+-        #[cfg(target_family = "windows")]
++        #[cfg(target_os = "windows")]
+         fn CreateFilePathFromWide(wide: &[u16]) -> UniquePtr<FilePath>;
+-        #[cfg(target_family = "windows")]
++        #[cfg(target_os = "windows")]
+         fn FilePathToWide(path: &FilePath) -> &[u16];
+ 
+         #[rust_name = "strip_trailing_separators"]
+@@ -41,6 +41,10 @@ unsafe impl Sync for ffi::FilePath {}
+ 
+ impl ffi::FilePath {
+     pub fn from_path(path: &Path) -> UniquePtr<Self> {
++        #[cfg(target_os = "cerulia")]
++        {
++            ffi::CreateFilePathFromBytes(path.as_os_str().as_encoded_bytes())
++        }
+         #[cfg(unix)]
+         {
+             use std::os::unix::ffi::OsStrExt;
+@@ -52,11 +56,15 @@ impl ffi::FilePath {
+             let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+             ffi::CreateFilePathFromWide(&wide)
+         }
+-        #[cfg(not(any(unix, windows)))]
++        #[cfg(not(any(unix, windows, target_os = "cerulia")))]
+         compile_error!("Unsupported platform for base::FilePath FFI");
+     }
+ 
+     pub fn to_path_buf(&self) -> PathBuf {
++        #[cfg(target_os = "cerulia")]
++        {
++            self.as_path().to_owned()
++        }
+         #[cfg(unix)]
+         {
+             use std::os::unix::ffi::OsStringExt;
+@@ -69,7 +77,7 @@ impl ffi::FilePath {
+             let wide = ffi::FilePathToWide(self);
+             PathBuf::from(std::ffi::OsString::from_wide(wide))
+         }
+-        #[cfg(not(any(unix, windows)))]
++        #[cfg(not(any(unix, windows, target_os = "cerulia")))]
+         compile_error!("Unsupported platform for base::FilePath FFI");
+     }
+ 
+@@ -77,13 +85,21 @@ impl ffi::FilePath {
+     /// store paths as bytes, allowing zero-copy references. Windows uses
+     /// UTF-16 internally, while Rust's `OsStr` uses WTF-8, so any
+     /// conversion on Windows requires allocation and is not zero-copy.
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub fn as_os_str(&self) -> &std::ffi::OsStr {
++        #[cfg(target_os = "cerulia")]
++        {
++            // The Cerulia std target uses byte-backed OsStr. All byte
++            // sequences are valid, including non-UTF8 volume filenames.
++            return unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(ffi::FilePathToBytes(self)) };
++        }
++        #[cfg(unix)]
+         use std::os::unix::ffi::OsStrExt;
+-        std::ffi::OsStr::from_bytes(ffi::FilePathToBytes(self))
++        #[cfg(unix)]
++        { std::ffi::OsStr::from_bytes(ffi::FilePathToBytes(self)) }
+     }
+ 
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub fn as_path(&self) -> &Path {
+         Path::new(self.as_os_str())
+     }
+@@ -93,7 +109,7 @@ impl ffi::FilePath {
+     }
+ 
+     /// Borrows `FilePath::value()` directly from C++ as a byte slice (no copy).
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     fn comparison_key(&self) -> &[u8] {
+         ffi::FilePathToBytes(self)
+     }
 diff --git a/base/files/memory_mapped_file_posix.cc b/base/files/memory_mapped_file_posix.cc
 index 7a73770..9edd9d6 100644
 --- a/base/files/memory_mapped_file_posix.cc
@@ -2669,6 +2843,40 @@ index ab9b2c5..9e216a9 100644
  
  mojom("mojom") {
    sources = [
+diff --git a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/BUILD.gn b/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/BUILD.gn
+index 3fddc06..0e80be9 100644
+--- a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/BUILD.gn
++++ b/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/BUILD.gn
+@@ -7,4 +7,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ mojom("mojo_bindings") {
+   sources = [ "cross_device_signin_qr_bubble.mojom" ]
+   webui_module_path = "/"
++  if (is_cerulia) {
++    enabled_features = [ "is_cerulia" ]
++  }
+ }
+diff --git a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom b/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom
+index 2409b13..d5ce5f0 100644
+--- a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom
++++ b/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/cross_device_signin_qr_bubble.mojom
+@@ -15,7 +15,7 @@ struct CrossDeviceSigninQrBubbleData {
+ 
+ // Used by the WebUI page to bootstrap communication.
+ // Messages sent from WebUI to C++.
+-[EnableIf=is_linux|is_mac|is_win]
++[EnableIf=is_linux|is_mac|is_win|is_cerulia]
+ interface PageHandlerFactory {
+   // Creates a PageHandler to enable communication with the C++ backend.
+   // |handler|: A pending receiver that will be bound to the C++ implementation.
+@@ -24,7 +24,7 @@ interface PageHandlerFactory {
+ };
+ 
+ // Messages sent from WebUI to C++.
+-[EnableIf=is_linux|is_mac|is_win]
++[EnableIf=is_linux|is_mac|is_win|is_cerulia]
+ interface PageHandler {
+   // Fetches the user's current account information and a generated QR code.
+   // This is called once by the frontend to populate the UI when it loads.
 diff --git a/chrome/browser/ui/webui/signin/history_sync_optin/BUILD.gn b/chrome/browser/ui/webui/signin/history_sync_optin/BUILD.gn
 index 86cb680..c5bda52 100644
 --- a/chrome/browser/ui/webui/signin/history_sync_optin/BUILD.gn
@@ -2926,6 +3134,20 @@ index d0912e6..8cbe82a 100644
  
  static_library("renderer") {
    sources = [
+diff --git a/components/safe_browsing/content/resources/download_file_types/BUILD.gn b/components/safe_browsing/content/resources/download_file_types/BUILD.gn
+index 960ff8c..ae96a3d 100644
+--- a/components/safe_browsing/content/resources/download_file_types/BUILD.gn
++++ b/components/safe_browsing/content/resources/download_file_types/BUILD.gn
+@@ -28,7 +28,8 @@ action("make_file_types_protobuf") {
+     target_arch = "win"
+   } else if (is_mac) {
+     target_arch = "mac"
+-  } else if (is_linux) {
++  } else if (is_linux || is_cerulia) {
++    # Use the existing ELF desktop download file-type policy.
+     target_arch = "linux"
+   } else {
+     # This will cause the script to fail.
 diff --git a/components/signin/features.gni b/components/signin/features.gni
 index cbd5ae2..d20b759 100644
 --- a/components/signin/features.gni
@@ -3396,7 +3618,7 @@ index 41a331f..6069159 100644
              #[cfg(feature = "std")]
              pub use std::hash::{BuildHasher, Hash};
 diff --git a/tools/grit/grit_args.gni b/tools/grit/grit_args.gni
-index cd2b6b9..c612274 100644
+index cd2b6b9..48d5ae4 100644
 --- a/tools/grit/grit_args.gni
 +++ b/tools/grit/grit_args.gni
 @@ -14,7 +14,7 @@ devtools_grd_path_no_ext = get_path_info(devtools_grd_path, "dir") + "/" +
@@ -3408,6 +3630,19 @@ index cd2b6b9..c612274 100644
  
  # Variables that are passed to grit with the -D flag.
  
+@@ -77,6 +77,12 @@ foreach(i, _grit_environment_vars) {
+ 
+ _target_platform = ""
+ 
++# Otherwise preprocess_if_expr inherits the Linux build host's sys.platform,
++# enabling WebUI imports which GN and Mojo did not generate for the guest.
++if (is_cerulia) {
++  _target_platform = "cerulia"
++}
++
+ if (is_android) {
+   _target_platform = "android"
+ }
 diff --git a/tools/variations/fieldtrial_to_struct.py b/tools/variations/fieldtrial_to_struct.py
 index 4d2158a..f38b969 100644
 --- a/tools/variations/fieldtrial_to_struct.py
@@ -3588,6 +3823,19 @@ index 409bbe5..830c2cc 100644
    static_library("view_pixel_diff_test_support") {
      testonly = true
      sources = [
+diff --git a/ui/webui/resources/mojo/BUILD.gn b/ui/webui/resources/mojo/BUILD.gn
+index 993cf76..4182d56 100644
+--- a/ui/webui/resources/mojo/BUILD.gn
++++ b/ui/webui/resources/mojo/BUILD.gn
+@@ -109,7 +109,7 @@ if ((!is_android && !is_ios) || is_desktop_android) {
+       [ "components/user_education/webui/user_education.mojom-webui.ts" ]
+ }
+ 
+-if (is_mac || is_win || is_linux || is_chromeos || is_android) {
++if (is_cerulia || is_mac || is_win || is_linux || is_chromeos || is_android) {
+   mojo_ts_files += [ "mojo/public/mojom/base/version.mojom-webui.ts" ]
+ }
+ 
 diff --git a/ui/webui/webui_features.gni b/ui/webui/webui_features.gni
 index dbce402..40fe358 100644
 --- a/ui/webui/webui_features.gni
