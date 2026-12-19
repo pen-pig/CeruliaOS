@@ -27,6 +27,7 @@ jobs:
       CHROMIUM_SRC: ${{ vars.CERULIA_CHROMIUM_SRC }}
       CERULIA_SDK: ${{ vars.CERULIA_CHROMIUM_SDK }}
       EZOS_PREPARE_CHROMIUM: '1'
+      CERULIA_LOG_DIR: ${{ github.workspace }}/temp/chromium/wsl
       EZOS_CHROMIUM_JOBS: ${{ vars.CERULIA_CHROMIUM_JOBS || '8' }}
     steps:
       - uses: actions/checkout@v4

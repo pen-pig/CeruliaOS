@@ -50,7 +50,7 @@ fi
 mkdir -p -- "$out"
 exec 9>"$out/.cerulia-build.lock"
 flock -n 9 || die 'another Cerulia build already holds the lock'
-logdir="$out/cerulia-logs"
+logdir=${CERULIA_LOG_DIR:-"$out/cerulia-logs"}
 mkdir -p -- "$logdir"
 log=$(mktemp "$logdir/build-XXXXXX.log")
 printf 'Build log: %s\n' "$log"
