@@ -19,25 +19,38 @@ case "$mode" in
               boot/mbr_usb.bin kernel/*.o kernel_raw.bin kernel.bin os-image.bin usb-image.bin
         exit 0
         ;;
-    run|build-only|no-run|chromium) ;;
+    run|build-only|no-run|chromium|chromium-build) ;;
     *)
-        echo "Usage: $0 [run|build-only|no-run|chromium|clean]" >&2
+        echo "Usage: $0 [run|build-only|no-run|chromium|chromium-build|clean]" >&2
         exit 2
         ;;
 esac
 
+require_chromium=${EZOS_REQUIRE_CHROMIUM:-0}
+if [[ "$mode" == chromium || "$mode" == chromium-build ]]; then require_chromium=1; fi
 if [[ "${EZOS_SKIP_CHROMIUM:-}" == 1 ]]; then
-    if [[ "$mode" == chromium ]]; then
-        echo "[ERROR] chromium mode conflicts with EZOS_SKIP_CHROMIUM=1." >&2
+    if [[ "$require_chromium" == 1 ]]; then
+        echo "[ERROR] full Chromium was requested but EZOS_SKIP_CHROMIUM=1." >&2
         exit 1
     fi
     echo "[Chromium port] skipped by EZOS_SKIP_CHROMIUM=1."
 else
-    if [[ "$mode" == chromium ]]; then
+    if [[ -n "${CHROMIUM_SRC:-}" && -z "${EZOS_CHROMIUM_OUT:-}" ]]; then
+        # Reuse the prepared graph when possible; the launcher validates the pinned
+        # inputs and serializes builds sharing the same output directory.
+        src=$(cd -- "$CHROMIUM_SRC" && pwd -P)
+        native_mode=prepare-build
+        if [[ -f "$src/out/Cerulia/build.ninja" && "${EZOS_PREPARE_CHROMIUM:-}" != 1 ]]; then
+            native_mode=build
+        fi
+        bash tools/build_chromium_wsl.sh "$native_mode" "$src"
+        export EZOS_CHROMIUM_OUT="$src/out/Cerulia"
+    elif [[ "$require_chromium" == 1 ]]; then
         "$PYTHON" -u tools/build_chromium_native.py --require
     else
         "$PYTHON" -u tools/build_chromium_native.py
     fi
+    if [[ "$mode" == chromium-build ]]; then exit 0; fi
     "$PYTHON" -u tools/build_chromium_port.py
 fi
 bash ci/build.sh

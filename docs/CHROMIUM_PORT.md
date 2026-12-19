@@ -9,6 +9,13 @@
 - 在 CeruliaOS 桌面双击 **Chromium**：管理员从挂载数据卷的 `/CHROMIUM.ELF` 启动；普通用户从自己的主目录启动同名文件，不会回退到管理员文件。须由用户安装可信的 Cerulia/i386 静态 ELF。目前系统镜像不包含 Chromium 可执行文件；未安装或装载失败时会显示提示，不会启动内置 Browser 作为替代。
 - CI 的 `chromium` job 复用主构建已校验的 BIOS/USB 镜像，单独构建 Skia skcms 和 V8 两个适配探针，并测试桌面快捷方式。产物 `chromium-port-components` 不是完整 Chromium，也不能重命名为 `CHROMIUM.ELF` 当浏览器用。系统发布只依赖主构建。
 
+### 完整 Chromium 构建与 CI
+
+- **Linux / WSL**：`CHROMIUM_SRC=/绝对路径/到/chromium/src EZOS_CHROMIUM_JOBS=8 bash build_and_test.sh chromium-build`。已有构建图会续编；没有则准备固定版本源码和 SDK 后再编译。Root-only WSL 同前，加 `CERULIA_ALLOW_ROOT=1`。此模式只编译完整 `chrome` 并打包，不启动 QEMU。原有 `chromium` 模式在此基础上构建系统并尝试启动。普通模式也会使用配置好的 Chromium 源码；需要强制要求浏览器时用 `EZOS_REQUIRE_CHROMIUM=1`。
+- **Windows**：`build_and_test.bat chromium-build` 接受 `EZOS_CHROMIUM_OUT` 所指的 Windows 宿主原生 GN 输出（或由 `CHROMIUM_SRC` 推导路径）；Windows Ninja 不能读取 WSL 生成的图，WSL 工作区用上述 Bash 入口。
+- **GitHub Actions**：`Full native Chromium` 在 main 推送或手动触发时单独运行，默认未启用，不替代轻量组件 CI。[标准托管 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 的磁盘小于 [Chromium 的建议](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/build_instructions.md)。如要启用，在 Actions Variables 设 `CERULIA_CHROMIUM_RUNNER` 为专用大容量 Linux runner 标签，`CERULIA_CHROMIUM_SRC` 为已同步固定版本与依赖的专用源码绝对路径，`CERULIA_CHROMIUM_SDK` 为独立 SDK 绝对路径。`CERULIA_CHROMIUM_JOBS` 可选，默认 8。CI 会重建 SDK、重新生成 GN 图并跑完整 `chrome`，而不是接受旧产物；仅在成功链接并通过原生 ELF 打包检查后上传测试盘与清单。当前 job 不做客体浏览器启动验收。
+- 不要把日常电脑或携带个人凭据的机器注册为公共仓库的自托管 runner。使用隔离且仅信任该工作流的构建环境；GitHub 有[自托管 runner 安全说明](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。
+
 ### 单独验证 Chromium 事件循环
 
 在 Linux 上准备好系统镜像、Zig 0.15.1 和 QEMU 后，可以独立验证 `poll`、`epoll` 和 `eventfd`。该测试直接链接移植层和 Cerulia C 运行库，无需下载 Chromium 源码。

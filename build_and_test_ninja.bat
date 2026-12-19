@@ -8,6 +8,10 @@ if /i "%~1"=="build-only" set "BUILD_ONLY=1"
 if /i "%~1"=="no-run" set "BUILD_ONLY=1"
 set "CHROMIUM_ONLY=0"
 if /i "%~1"=="chromium" set "CHROMIUM_ONLY=1"
+set "REQUIRE_CHROMIUM=%EZOS_REQUIRE_CHROMIUM%"
+if "%CHROMIUM_ONLY%"=="1" set "REQUIRE_CHROMIUM=1"
+if /i "%~1"=="chromium-build" set "REQUIRE_CHROMIUM=1"
+if not defined EZOS_CHROMIUM_OUT if defined CHROMIUM_SRC set "EZOS_CHROMIUM_OUT=%CHROMIUM_SRC%\out\Cerulia"
 
 rem ===== locate python =====
 set "PYEXE="
@@ -34,18 +38,20 @@ for %%P in ("%PYEXE%") do set "PATH=%%~dpP;%PATH%"
 rem Build the configured browser before touching the OS or VM. A normal build
 rem still works without a Cerulia GN target; chromium mode requires one.
 if "%EZOS_SKIP_CHROMIUM%"=="1" (
-    if "%CHROMIUM_ONLY%"=="1" (
-        echo [ERROR] chromium mode conflicts with EZOS_SKIP_CHROMIUM=1.
+    if "%REQUIRE_CHROMIUM%"=="1" (
+        echo [ERROR] full Chromium was requested but EZOS_SKIP_CHROMIUM=1.
         exit /b 1
     )
 ) else (
-    if "%CHROMIUM_ONLY%"=="1" (
+    if "%REQUIRE_CHROMIUM%"=="1" (
         "%PYEXE%" -u tools\build_chromium_native.py --require
     ) else (
         "%PYEXE%" -u tools\build_chromium_native.py
     )
     if errorlevel 1 exit /b 1
 )
+
+if /i "%~1"=="chromium-build" exit /b 0
 
 rem Catch incomplete checkouts before Ninja reports a generated file missing.
 "%PYEXE%" tools/check_build_inputs.py
@@ -91,7 +97,7 @@ if not exist "%NINJA%" (
     set "NINJA=ninja"
 )
 
-rem Keep local builds cool; native Chromium always uses a single worker.
+rem Keep local builds cool; native Chromium defaults to a single worker.
 set "NINJA_JOBS=2"
 if defined EZOS_BUILD_JOBS set "NINJA_JOBS=%EZOS_BUILD_JOBS%"
 if "%EZOS_SKIP_RUSTZIG%"=="" (
