@@ -1173,14 +1173,17 @@ index 6ec1ff1..58a8d11 100644
      "//buildtools/third_party/libc++:config",
    ]
 diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
-index 6149578..2a1211c 100644
+index 6149578..629ed62 100644
 --- a/chrome/BUILD.gn
 +++ b/chrome/BUILD.gn
-@@ -298,6 +298,28 @@ if (!is_android && !is_mac) {
+@@ -298,6 +298,31 @@ if (!is_android && !is_mac) {
        sources += [ "app/chrome_exe_main_aura.cc" ]
      }
- 
+
 +    if (is_cerulia) {
++      # Keep symbols in the individual objects for diagnostics, not in
++      # the final static ELF copied onto the guest volume.
++      ldflags = [ "-Wl,--strip-all" ]
 +      sources += [
 +        "app/chrome_main.cc",
 +        "app/chrome_main_delegate.cc",
@@ -4071,6 +4074,19 @@ index dbf5936..697b74d 100644
         is_fuchsia || is_ios)
  
  component("menus") {
+diff --git a/ui/strings/app_locale_settings.grd b/ui/strings/app_locale_settings.grd
+index 7bd6a4b..c3eda27 100644
+--- a/ui/strings/app_locale_settings.grd
++++ b/ui/strings/app_locale_settings.grd
+@@ -218,7 +218,7 @@
+           75%
+         </message>
+       </if>
+-      <if expr="is_linux or is_android or is_bsd or is_fuchsia">
++      <if expr="is_linux or is_android or is_bsd or is_fuchsia or os == 'cerulia'">
+         <!-- The font used in Web UI (e.g. History). Note that these are only
+              backups. We try to use the system font if possible. -->
+         <message name="IDS_WEB_FONT_FAMILY" use_name_for_id="true">
 diff --git a/ui/views/BUILD.gn b/ui/views/BUILD.gn
 index 409bbe5..830c2cc 100644
 --- a/ui/views/BUILD.gn

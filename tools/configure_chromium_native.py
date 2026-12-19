@@ -23,9 +23,13 @@ REVISIONS = {
 # Bind archive builds to the same DEPS and pristine patch inputs as Git builds.
 # This checks the files we change, not the provenance of an entire archive.
 DEPS_HASH = "593bf741b30af2e69e294bc47b8e773b97c273bf1f9f841a72a1908659244f41"
-BROWSER_INPUTS = "dde1ad4643a5bb0f3121b5cfcdc4e6c49533eb36cb3fa17e8685339fe99a7e12"
+BROWSER_INPUTS = "78ae7e02021706dd27a15faf449ac3fd03ede4e18d86dc85a03c7c5d30f5bd83"
 RUST_INPUTS = "a45dc9581ef2228e0b551a232a95131988a7aba5777888470259ff909788bdf3"
 DEPENDENCY_INPUTS = {
+    "v8/src/wasm/wasm-objects.cc":
+        "1a9fc688b88399b5543578f25b779288257da7a7139023e7a8f06caa400ecd77",
+    "v8/src/libsampler/sampler.cc":
+        "db7b22613ff48155747efe4f0f1f345d16dda217049119780d343b22d5810e1f",
     "v8/src/wasm/std-object-sizes.h":
         "99ec7966e448ee48bb56c1a1b69629f4c4ba13f02cdd51bb3f92986eadab0b08",
     "v8/src/base/debug/stack_trace.cc":

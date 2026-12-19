@@ -231,3 +231,27 @@ diff --git a/src/wasm/std-object-sizes.h b/src/wasm/std-object-sizes.h
      !V8_USE_ADDRESS_SANITIZER && !V8_USE_MEMORY_SANITIZER && defined(DEBUG) && \
      V8_COMPRESS_POINTERS && !defined(V8_GC_MOLE) && defined(_LIBCPP_VERSION)
  #define UPDATE_WHEN_CLASS_CHANGES(classname, size)                       \
+diff --git a/src/wasm/wasm-objects.cc b/src/wasm/wasm-objects.cc
+--- a/src/wasm/wasm-objects.cc
++++ b/src/wasm/wasm-objects.cc
+@@ -4,7 +4,7 @@
+
+ #include "src/wasm/wasm-objects.h"
+
+-#if V8_TARGET_OS_LINUX
++#if defined(V8_TARGET_OS_LINUX)
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ // `sys/mman.h defines `MAP_TYPE`, but `MAP_TYPE` also gets defined within V8.
+diff --git a/src/libsampler/sampler.cc b/src/libsampler/sampler.cc
+--- a/src/libsampler/sampler.cc
++++ b/src/libsampler/sampler.cc
+@@ -467,7 +467,7 @@
+   ucontext_t* ucontext = reinterpret_cast<ucontext_t*>(context);
+ #if !(V8_OS_OPENBSD || V8_OS_ZOS || \
+       (V8_OS_LINUX && (V8_HOST_ARCH_S390X || V8_HOST_ARCH_PPC64)))
+-  mcontext_t& mcontext = ucontext->uc_mcontext;
++  [[maybe_unused]] mcontext_t& mcontext = ucontext->uc_mcontext;
+ #elif V8_OS_ZOS
+   __mcontext_t_* mcontext = reinterpret_cast<__mcontext_t_*>(context);
+ #endif
