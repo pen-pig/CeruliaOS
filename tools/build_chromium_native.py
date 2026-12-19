@@ -22,6 +22,9 @@ NOTE_DESC = b"Chromium-i686-v1\0"
 GUEST_NAME = "CHROMIUM.ELF"
 DATA_DISK = "chromium-test.vhd"
 MANIFEST = "native-build.json"
+# Required by the pinned desktop GN target (external ICU and V8 snapshot).
+STARTUP_ASSETS = ("resources.pak", "chrome_100_percent.pak", "icudtl.dat",
+                  "v8_context_snapshot.bin", "locales/en-US.pak")
 
 
 def hash_file(path):
@@ -158,6 +161,9 @@ def package(build_dir, output, binary):
     image = browser.read_bytes()
     verify_chromium(image)
     assets = asset_names(build_dir)
+    for name in STARTUP_ASSETS:
+        if name not in assets or not bounded_file(build_dir, name).stat().st_size:
+            raise ValueError(f"missing or empty Chromium startup asset: {name}")
     total = len(image) + sum(bounded_file(build_dir, n).stat().st_size for n in assets)
     if total > 448 * MIB:
         raise ValueError("the Chromium test package exceeds 448 MiB")
@@ -217,13 +223,15 @@ def main():
     p.add_argument("--ninja", default=os.environ.get("EZOS_CHROMIUM_NINJA"))
     p.add_argument("--require", action="store_true")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--package-only", action="store_true",
+                      help="recreate the test disk from a completed native build without running Ninja")
     mode.add_argument("--run", action="store_true", help="boot the verified package in a disposable QEMU overlay")
     mode.add_argument("--dry-run", action="store_true", help="check the configured Ninja graph without compiling or packaging")
     p.add_argument("--image", type=Path, default=ROOT / "os-image.bin")
     args = p.parse_args()
     if args.build_dir is None:
         message = "[Chromium native] No Cerulia GN build configured (EZOS_CHROMIUM_OUT); no browser built."
-        if args.require or args.run or args.dry_run:
+        if args.require or args.run or args.dry_run or args.package_only:
             p.exit(1, message + "\n")
         print(message, flush=True)
         return 0
@@ -233,6 +241,9 @@ def main():
         verify_config(build_dir)
         if args.run:
             return run_qemu(build_dir, output, args.image.resolve(), args.binary)
+        if args.package_only:
+            package(build_dir, output, args.binary)
+            return 0
         ninja = args.ninja or (ROOT / "ninja.exe" if (ROOT / "ninja.exe").is_file() and os.name == "nt"
                                else shutil.which("ninja"))
         if not ninja:

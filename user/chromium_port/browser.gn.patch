@@ -201,12 +201,12 @@ index 486f8f9..c46d78a 100644
  
  }  // namespace base
 diff --git a/base/files/file.rs b/base/files/file.rs
-index 9a9c064..3f2fc24 100644
+index 9a9c064..29215bf 100644
 --- a/base/files/file.rs
 +++ b/base/files/file.rs
-@@ -8,6 +8,35 @@
+@@ -8,6 +8,50 @@
  //! development and may be replaced with `std::fs::File` in the future.
- 
+
  use std::fmt;
 +
 +// The bare target has no std::os::fd. Keep the same ownership transfer as
@@ -228,6 +228,21 @@ index 9a9c064..3f2fc24 100644
 +}
 +
 +#[cfg(target_os = "cerulia")]
++impl std::io::Read for OwnedPlatformFile {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        unsafe extern "C" {
++            fn read(fd: i32, buf: *mut u8, size: usize) -> isize;
++        }
++        // SAFETY: self owns the fd, and buf is writable for the entire call.
++        let count = unsafe { read(self.0, buf.as_mut_ptr(), buf.len()) };
++        if count < 0 {
++            return Err(std::io::Error::other("guest read failed"));
++        }
++        Ok(count as usize)
++    }
++}
++
++#[cfg(target_os = "cerulia")]
 +impl Drop for OwnedPlatformFile {
 +    fn drop(&mut self) {
 +        unsafe extern "C" {
@@ -240,7 +255,7 @@ index 9a9c064..3f2fc24 100644
  #[cfg(target_family = "unix")]
  use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd as OwnedPlatformFile};
  #[cfg(target_family = "windows")]
-@@ -30,17 +59,17 @@ pub mod ffi {
+@@ -30,17 +74,17 @@ pub mod ffi {
          /// # Safety
          /// `fd` must be an open file descriptor that the caller owns. Ownership
          /// is transferred to the returned `File`.
@@ -250,7 +265,7 @@ index 9a9c064..3f2fc24 100644
 -        #[cfg(target_family = "unix")]
 +        #[cfg(not(target_os = "windows"))]
          fn TakeRawFd(file: Pin<&mut File>) -> i32;
- 
+
          /// # Safety
          /// `handle` must be an open `HANDLE` that the caller owns. Ownership is
          /// transferred to the returned `File`.
@@ -260,9 +275,9 @@ index 9a9c064..3f2fc24 100644
 -        #[cfg(target_family = "windows")]
 +        #[cfg(target_os = "windows")]
          fn TakeRawHandle(file: Pin<&mut File>) -> usize;
- 
+
          #[rust_name = "is_valid"]
-@@ -100,7 +129,7 @@ impl From<OwnedPlatformFile> for File {
+@@ -100,7 +144,7 @@ impl From<OwnedPlatformFile> for File {
      fn from(handle: OwnedPlatformFile) -> Self {
          // SAFETY: `handle` is an `OwnedPlatformFile`, so the raw handle is
          // open and owned, and `into_raw_*` relinquishes that ownership to C++.
@@ -271,7 +286,7 @@ index 9a9c064..3f2fc24 100644
          let file = unsafe { ffi::CreateFileFromRawFd(handle.into_raw_fd()) };
          // SAFETY: As above.
          #[cfg(target_family = "windows")]
-@@ -119,7 +148,7 @@ impl TryFrom<File> for OwnedPlatformFile {
+@@ -119,7 +163,7 @@ impl TryFrom<File> for OwnedPlatformFile {
          assert!(!file.inner().is_async(), "Async base::File is not supported in Rust");
          // SAFETY: `file.is_valid()` was true, so `TakePlatformFile()` returned
          // a valid owned OS handle and relinquished C++ ownership.
@@ -1677,6 +1692,34 @@ index 83834c5..1fa5be5 100644
  
  build_webui("build") {
    grd_prefix = "app_home"
+diff --git a/chrome/browser/resources/certificate_manager/certificate_manager.html.ts b/chrome/browser/resources/certificate_manager/certificate_manager.html.ts
+index ddd3889..4a03e8a 100644
+--- a/chrome/browser/resources/certificate_manager/certificate_manager.html.ts
++++ b/chrome/browser/resources/certificate_manager/certificate_manager.html.ts
+@@ -5,7 +5,9 @@
+ import {html} from '//resources/lit/v3_0/lit.rollup.js';
+
+ import type {CertificateManagerElement} from './certificate_manager.js';
++// <if expr="is_linux or is_win or is_macosx or is_chromeos">
+ import {CertificateSource} from './certificate_manager.mojom-webui.js';
++// </if>
+ import {Page} from './navigation.js';
+
+ export function getHtml(this: CertificateManagerElement) {
+diff --git a/chrome/browser/resources/certificate_manager/certificate_manager.ts b/chrome/browser/resources/certificate_manager/certificate_manager.ts
+index c1a7860..6eff25c 100644
+--- a/chrome/browser/resources/certificate_manager/certificate_manager.ts
++++ b/chrome/browser/resources/certificate_manager/certificate_manager.ts
+@@ -40,7 +40,9 @@ import {PromiseResolver} from '//resources/js/promise_resolver.js';
+ import {CrLitElement} from '//resources/lit/v3_0/lit.rollup.js';
+
+ import type {CertificateConfirmationDialogElement} from './certificate_confirmation_dialog.js';
++// <if expr="is_linux or is_win or is_macosx or is_chromeos">
+ import type {CertificateListElement} from './certificate_list.js';
++// </if>
+ import {getCss} from './certificate_manager.css.js';
+ import {getHtml} from './certificate_manager.html.js';
+ import type {ActionResult, SummaryCertInfo} from './certificate_manager.mojom-webui.js';
 diff --git a/chrome/browser/resources/signin/history_sync_optin/BUILD.gn b/chrome/browser/resources/signin/history_sync_optin/BUILD.gn
 index 82a58fa..48d87aa 100644
 --- a/chrome/browser/resources/signin/history_sync_optin/BUILD.gn
@@ -1703,6 +1746,19 @@ index 1d85b91..adb7a3b 100644
  
  build_webui("build") {
    grd_prefix = "tab_search"
+diff --git a/chrome/browser/resources/webui_toolbar/location_bar.ts b/chrome/browser/resources/webui_toolbar/location_bar.ts
+index 8cb0c4b..dc96b68 100644
+--- a/chrome/browser/resources/webui_toolbar/location_bar.ts
++++ b/chrome/browser/resources/webui_toolbar/location_bar.ts
+@@ -55,7 +55,7 @@ export class LocationBarElement extends CrLitElement implements
+   // <if expr="is_macosx">
+   static readonly LOCATION_BAR_PREFERRED_WIDTH = 292;
+   // </if>
+-  // <if expr="is_linux">
++  // <if expr="is_linux or os == 'cerulia'">
+   static readonly LOCATION_BAR_PREFERRED_WIDTH = 358;
+   // </if>
+   // <if expr="is_chromeos">
 diff --git a/chrome/browser/search/BUILD.gn b/chrome/browser/search/BUILD.gn
 index efb634c..6d0221b 100644
 --- a/chrome/browser/search/BUILD.gn
@@ -2561,6 +2617,19 @@ index e743468..ea663a6 100644
  
  source_set("cookie_controls") {
    sources = []
+diff --git a/chrome/browser/ui/views/location_bar/webui_location_bar.cc b/chrome/browser/ui/views/location_bar/webui_location_bar.cc
+index fb3c4b9..32ffe10 100644
+--- a/chrome/browser/ui/views/location_bar/webui_location_bar.cc
++++ b/chrome/browser/ui/views/location_bar/webui_location_bar.cc
+@@ -702,7 +702,7 @@ gfx::Size WebUILocationBar::PreferredSize() const {
+   constexpr int kPreferredWidth = 258;
+ #elif BUILDFLAG(IS_MAC)
+   constexpr int kPreferredWidth = 292;
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+   constexpr int kPreferredWidth = 358;
+ #elif BUILDFLAG(IS_CHROMEOS)
+   constexpr int kPreferredWidth = 284;
 diff --git a/chrome/browser/ui/views/media_preview/BUILD.gn b/chrome/browser/ui/views/media_preview/BUILD.gn
 index 28f0696..0e8e022 100644
 --- a/chrome/browser/ui/views/media_preview/BUILD.gn
@@ -3121,6 +3190,19 @@ index ce4ecff..4e00d43 100644
 -  enable_on_device_translation = is_mac || is_win || is_linux || is_chromeos
 +  enable_on_device_translation = is_cerulia || is_mac || is_win || is_linux || is_chromeos
  }
+diff --git a/components/policy/tools/generate_policy_source.py b/components/policy/tools/generate_policy_source.py
+index bae3831..b6b2a5f 100644
+--- a/components/policy/tools/generate_policy_source.py
++++ b/components/policy/tools/generate_policy_source.py
+@@ -38,7 +38,7 @@ PLATFORM_STRINGS = {
+   'chrome.win': ['win'],
+   'chrome.linux': ['linux'],
+   'chrome.mac': ['mac'],
+-  'chrome.*': ['win', 'mac', 'linux'],
++  'chrome.*': ['win', 'mac', 'linux', 'cerulia'],
+   'chrome.win7': ['win'],
+ }
+
 diff --git a/components/record_replay/content/renderer/BUILD.gn b/components/record_replay/content/renderer/BUILD.gn
 index d0912e6..8cbe82a 100644
 --- a/components/record_replay/content/renderer/BUILD.gn
@@ -3172,6 +3254,105 @@ index 7bb1f57..879e681 100644
 -      is_android || is_chromeos || is_ios || is_linux || is_mac || is_win
 +      is_android || is_cerulia || is_chromeos || is_ios || is_linux || is_mac || is_win
  }
+diff --git a/components/user_data_importer/utility/BUILD.gn b/components/user_data_importer/utility/BUILD.gn
+index f027c4a..c19a836 100644
+--- a/components/user_data_importer/utility/BUILD.gn
++++ b/components/user_data_importer/utility/BUILD.gn
+@@ -87,6 +87,9 @@ rust_static_library("zip_ffi_glue") {
+     "//third_party/rust/serde_json_lenient/v0_2:lib",
+     "//third_party/rust/zip/v8:lib",
+   ]
++  if (is_cerulia) {
++    deps += [ "//base:file" ]
++  }
+ }
+
+ copy("valid_test_archive_files") {
+diff --git a/components/user_data_importer/utility/parsing_ffi/history.rs b/components/user_data_importer/utility/parsing_ffi/history.rs
+index f9b6cd4..1bde93f 100644
+--- a/components/user_data_importer/utility/parsing_ffi/history.rs
++++ b/components/user_data_importer/utility/parsing_ffi/history.rs
+@@ -11,13 +11,11 @@ use std::io::Read;
+ use std::mem;
+ use std::pin::Pin;
+
+-#[cfg(target_family = "unix")]
++#[cfg(any(target_family = "unix", target_os = "cerulia"))]
+ use crate::json::STREAM_BUFFER_SIZE;
+-#[cfg(target_family = "unix")]
++#[cfg(any(target_family = "unix", target_os = "cerulia"))]
+ use crate::models::StablePortabilityHistoryJSONEntry;
+-#[cfg(target_family = "unix")]
+-use std::fs;
+-#[cfg(target_family = "unix")]
++#[cfg(any(target_family = "unix", target_os = "cerulia"))]
+ use std::io::BufReader;
+
+ // A trait for history callbacks to allow for generic implementation of
+@@ -140,16 +138,16 @@ pub fn parse_safari_history(
+
+ // Attempts to parse a file in the stable portability history format. Returns
+ // whether parsing was successful.
+-#[cfg(target_family = "unix")]
++#[cfg(any(target_family = "unix", target_os = "cerulia"))]
+ pub fn parse_stable_portability_history(
+-    file: fs::File,
++    file: impl Read,
+     mut history_callback: UniquePtr<ffi::StablePortabilityHistoryCallbackFromRust>,
+     history_size_threshold: usize,
+ ) {
+     let mut history = CxxVector::<ffi::StablePortabilityHistoryEntry>::new();
+     let result = {
+         let stream_reader = BufReader::with_capacity(STREAM_BUFFER_SIZE, file);
+-        json::deserialize_top_level::<StablePortabilityHistoryJSONEntry, std::fs::File>(
++        json::deserialize_top_level::<StablePortabilityHistoryJSONEntry, _>(
+             stream_reader,
+             ffi::FileType::StablePortabilityHistory,
+             |history_item| {
+diff --git a/components/user_data_importer/utility/parsing_ffi/lib.rs b/components/user_data_importer/utility/parsing_ffi/lib.rs
+index 5e48380..ca53e34 100644
+--- a/components/user_data_importer/utility/parsing_ffi/lib.rs
++++ b/components/user_data_importer/utility/parsing_ffi/lib.rs
+@@ -8,6 +8,11 @@ mod models;
+ mod utils;
+ mod zip_archive;
+
++#[cfg(target_os = "cerulia")]
++chromium::import! {
++    "//base:file";
++}
++
+ use crate::zip_archive::{ResultOfZipFileArchive, ZipFileArchive};
+
+ #[cfg(target_family = "unix")]
+@@ -107,7 +112,7 @@ mod ffi {
+         ///
+         /// Caller needs to guarantee that `owned_fd` is an owned file descriptor.
+         /// See <https://doc.rust-lang.org/beta/std/io/index.html#io-safety> for more details.
+-        #[cfg(target_family = "unix")]
++        #[cfg(not(target_os = "windows"))]
+         unsafe fn parse_stable_portability_history(
+             owned_fd: i32,
+             history_callback: UniquePtr<StablePortabilityHistoryCallbackFromRust>,
+@@ -123,14 +128,17 @@ mod ffi {
+ ///
+ /// Caller needs to guarantee that `owned_fd` is an owned file descriptor.
+ /// See <https://doc.rust-lang.org/beta/std/io/index.html#io-safety> for more details.
+-#[cfg(target_family = "unix")]
++#[cfg(any(target_family = "unix", target_os = "cerulia"))]
+ unsafe fn parse_stable_portability_history(
+     owned_fd: i32,
+     history_callback: cxx::UniquePtr<ffi::StablePortabilityHistoryCallbackFromRust>,
+     history_size_threshold: usize,
+ ) {
+     // SAFETY: Safety requirements are propagated from our caller.
++    #[cfg(target_family = "unix")]
+     let file = unsafe { fs::File::from_raw_fd(owned_fd) };
++    #[cfg(target_os = "cerulia")]
++    let file = unsafe { file::OwnedPlatformFile::from_raw_fd(owned_fd) };
+     history::parse_stable_portability_history(file, history_callback, history_size_threshold)
+ }
+
 diff --git a/components/variations/client_filterable_state.cc b/components/variations/client_filterable_state.cc
 index 9fb1df2..2f42005 100644
 --- a/components/variations/client_filterable_state.cc
@@ -3617,6 +3798,86 @@ index 41a331f..6069159 100644
              pub use std::ffi::{OsStr, OsString};
              #[cfg(feature = "std")]
              pub use std::hash::{BuildHasher, Hash};
+diff --git a/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/lib.rs b/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/lib.rs
+index 90cc185..2123ed5 100644
+--- a/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/lib.rs
++++ b/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/lib.rs
+@@ -23,9 +23,9 @@ mod no_std_compat {
+
+ #[macro_use]
+ mod common;
+-#[cfg(all(not(target_family = "wasm"), any(windows, unix)))]
++#[cfg(all(not(target_family = "wasm"), any(windows, unix, target_os = "cerulia")))]
+ mod native;
+-#[cfg(all(not(target_family = "wasm"), any(windows, unix)))]
++#[cfg(all(not(target_family = "wasm"), any(windows, unix, target_os = "cerulia")))]
+ mod platform;
+ mod typed;
+ mod unix;
+@@ -39,9 +39,9 @@ mod private {
+ }
+
+ pub use common::*;
+-#[cfg(all(not(target_family = "wasm"), any(windows, unix)))]
++#[cfg(all(not(target_family = "wasm"), any(windows, unix, target_os = "cerulia")))]
+ pub use native::*;
+-#[cfg(all(not(target_family = "wasm"), any(windows, unix)))]
++#[cfg(all(not(target_family = "wasm"), any(windows, unix, target_os = "cerulia")))]
+ pub use platform::*;
+ pub use typed::*;
+ pub use unix::*;
+diff --git a/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/native.rs b/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/native.rs
+index f623e14..b3f660d 100644
+--- a/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/native.rs
++++ b/third_party/rust/chromium_crates_io/vendor/typed-path-v0_12/src/native.rs
+@@ -3,19 +3,19 @@ pub use self::utf8::*;
+
+ mod non_utf8 {
+     /// [`Encoding`](crate::Encoding) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type NativeEncoding = crate::unix::UnixEncoding;
+
+     /// [`Path`](crate::Path) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type NativePath = crate::unix::UnixPath;
+
+     /// [`PathBuf`](crate::PathBuf) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type NativePathBuf = crate::unix::UnixPathBuf;
+
+     /// [`Component`](crate::Component) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type NativeComponent<'a> = crate::unix::UnixComponent<'a>;
+
+     /// [`Encoding`](crate::Encoding) that is native to the platform during compilation
+@@ -48,19 +48,19 @@ mod non_utf8 {
+
+ mod utf8 {
+     /// [`Utf8Path`](crate::Utf8Encoding) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type Utf8NativeEncoding = crate::unix::Utf8UnixEncoding;
+
+     /// [`Utf8Path`](crate::Utf8Path) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type Utf8NativePath = crate::unix::Utf8UnixPath;
+
+     /// [`Utf8PathBuf`](crate::Utf8PathBuf) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type Utf8NativePathBuf = crate::unix::Utf8UnixPathBuf;
+
+     /// [`Utf8Component`](crate::Utf8Component) that is native to the platform during compilation
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     pub type Utf8NativeComponent<'a> = crate::unix::Utf8UnixComponent<'a>;
+
+     /// [`Utf8Path`](crate::Utf8Encoding) that is native to the platform during compilation
 diff --git a/tools/grit/grit_args.gni b/tools/grit/grit_args.gni
 index cd2b6b9..48d5ae4 100644
 --- a/tools/grit/grit_args.gni

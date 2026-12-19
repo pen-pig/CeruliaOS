@@ -15,7 +15,7 @@ esac
 [[ $# -le 2 ]] || die 'too many arguments'
 [[ $(uname -s) == Linux ]] || die 'run this script inside Linux or WSL, not Windows PowerShell'
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-src=${2:-${CHROMIUM_SRC:-/mnt/d/MyOS/src}}
+src=${2:-${CHROMIUM_SRC:-"$HOME/cerulia-modern/source-160"}}
 [[ -f "$src/DEPS" && -f "$src/chrome/BUILD.gn" ]] || die "not a Chromium src checkout: $src"
 src=$(cd -- "$src" && pwd -P)
 out="$src/out/Cerulia"
@@ -24,9 +24,17 @@ for tool in git python3 df; do command -v "$tool" >/dev/null || die "missing $to
 df -hP -- "$src" "$root"
 config=(python3 "$root/tools/configure_chromium_native.py")
 native=(python3 "$root/tools/build_chromium_native.py" --require --build-dir "$out")
+resume_sdk() {
+  # A regenerated graph must keep the SDK it was built with, even after
+  # clearing the CeruliaOS packaging directory or starting a fresh shell.
+  CERULIA_SDK=$("${config[@]}" graph-sdk "$src") || die 'could not resume the native SDK; use prepare-build'
+  export CERULIA_SDK
+  printf 'Native SDK: %s\n' "$CERULIA_SDK"
+}
 if [[ "$mode" == check ]]; then
   "${config[@]}" check "$src"
   if [[ -f "$out/build.ninja" ]]; then
+    resume_sdk
     "${native[@]}" --dry-run
   else
     printf '%s\n' 'No Cerulia GN graph yet. Nothing was built.'
@@ -42,15 +50,15 @@ fi
 mkdir -p -- "$out"
 exec 9>"$out/.cerulia-build.lock"
 flock -n 9 || die 'another Cerulia build already holds the lock'
-logdir="$root/temp/chromium/wsl"
+logdir="$out/cerulia-logs"
 mkdir -p -- "$logdir"
 log=$(mktemp "$logdir/build-XXXXXX.log")
 printf 'Build log: %s\n' "$log"
 exec > >(tee -a "$log") 2>&1
 trap 'rc=$?; if (( rc != 0 )); then printf "Build stopped (%s). See %s\n" "$rc" "$log" >&2; fi' EXIT
 state=$("${config[@]}" check "$src")
-export CERULIA_SDK=${CERULIA_SDK:-"$root/temp/chromium/wsl-sdk"}
 if [[ "$mode" == prepare-build ]]; then
+  export CERULIA_SDK=${CERULIA_SDK:-"$out/cerulia-sdk"}
   for tool in gn ninja pkg-config nasm nice ionice; do
     command -v "$tool" >/dev/null || die "missing $tool"
   done
@@ -66,6 +74,7 @@ if [[ "$mode" == prepare-build ]]; then
   "${config[@]}" gen "$src"
 else
   [[ "$state" == prepared && -f "$out/build.ninja" ]] || die 'no prepared native graph; use prepare-build after reviewing the source'
+  resume_sdk
 fi
 "${native[@]}"
 printf '%s\n' 'Native ELF packaged. Chromium has not yet been boot-tested in CeruliaOS.'

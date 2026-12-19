@@ -86,6 +86,53 @@ class ChromiumBuildTests(unittest.TestCase):
                     generate.assert_not_called()
                 self.assertEqual(marker.exists(), prepared)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "WSL graph uses absolute Linux paths")
+    def test_resume_sdk_after_temp_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(configure.os.environ, CERULIA_SDK=""):
+            src = Path(tmp)
+            llvm = src / "third_party/llvm-build/Release+Asserts/bin"
+            llvm.mkdir(parents=True)
+            out = src / "out/Cerulia"
+            out.mkdir(parents=True)
+            sdk = src / "persistent sdk"
+            for name in ("include/runtime_abi.h", "include/__external_threading", "lib/start.o", "lib/c.a",
+                         "lib/crt.a", "lib/compiler_rt.a", "lib/user.ld"):
+                (sdk / name).parent.mkdir(parents=True, exist_ok=True)
+                (sdk / name).touch()
+            (sdk / "bin").mkdir()
+            for path in [sdk / "bin" / n for n in ("cc", "c++", "link")] + [
+                llvm / n for n in ("clang", "clang++", "ld.lld")
+            ]:
+                path.touch(mode=0o755)
+            for name in ("x86-linux-musl", "generic-musl", "x86-linux-any", "any-linux-any"):
+                (sdk / "headers" / name).mkdir(parents=True)
+            (sdk / "bin/header-path").write_text(str(sdk / "headers") + "\n")
+            (sdk / "bin/llvm-path").write_text(str(llvm) + "\n")
+            graph = out / "toolchain.ninja"
+            graph.write_text(f'  command = "{sdk}/bin/cc" -c input.c\n'
+                             f'  command =  "{sdk}/bin/c++" -c input.cc\n'
+                             f'  command = "python3" "wrapper.py" -- "{sdk}/bin/link" -o app\n')
+            self.assertEqual(configure.graph_sdk(src), sdk)
+            with patch.dict(configure.os.environ, CERULIA_SDK=str(src / "temp/stale")):
+                with self.assertRaisesRegex(ValueError, "Graph uses"):
+                    configure.graph_sdk(src)
+            (sdk / "headers/generic-musl").rmdir()
+            with self.assertRaisesRegex(ValueError, "Missing Zig SDK headers"):
+                configure.graph_sdk(src)
+            (sdk / "headers/generic-musl").mkdir()
+            good = graph.read_text()
+            graph.write_text(good.replace(f"{sdk}/bin/link", "/other/bin/link"))
+            with self.assertRaisesRegex(ValueError, "one Cerulia SDK"):
+                configure.graph_sdk(src)
+            graph.write_text(good)
+            (sdk / "lib/start.o").unlink()
+            with self.assertRaisesRegex(ValueError, "start.o"):
+                configure.graph_sdk(src)
+            graph.write_text(f'  command = "{sdk}/bin/cc" -c a\n'
+                             '  command = "/other/bin/c++" -c b\n')
+            with self.assertRaisesRegex(ValueError, "one Cerulia SDK"):
+                configure.graph_sdk(src)
+
     def test_elf_fails_closed(self):
         native.verify_chromium(make_elf())
         for blob in (b"MZ", make_elf(note=False), make_elf(interpreter=True), make_elf()[:200]):
@@ -141,6 +188,9 @@ class ChromiumBuildTests(unittest.TestCase):
             (source / "args.gn").write_text(CONFIG, encoding="ascii")
             browser = source / "chrome"
             browser.write_bytes(make_elf())
+            (source / "build.ninja").touch()
+            for name in ("chrome_100_percent.pak", "icudtl.dat", "v8_context_snapshot.bin"):
+                (source / name).write_bytes(b"fixture")
             (source / "resources.pak").write_bytes(b"test-asset")
             (source / "locales").mkdir()
             locales = source / "locales"
@@ -150,6 +200,17 @@ class ChromiumBuildTests(unittest.TestCase):
             original_disk.write_bytes(b"user data unchanged")
             native.package(source, output, "chrome")
             disk = output / native.DATA_DISK
+            shutil.rmtree(output)  # Simulate cleanup of the test package, not the GN build.
+            argv = ["build_chromium_native", "--build-dir", str(source), "--package-only",
+                    "--out-dir", str(output), "--binary", "chrome"]
+            with patch.object(sys, "argv", argv), patch.object(native.subprocess, "run") as run:
+                (source / "icudtl.dat").write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, "icudtl.dat"):
+                    native.package(source, output, "chrome")
+                self.assertFalse(disk.exists())
+                (source / "icudtl.dat").write_bytes(b"fixture")
+                self.assertEqual(native.main(), 0)
+                run.assert_not_called()
             fs = Exfat(disk)
             self.assertEqual(fs.read_path("/CHROMIUM.ELF"), make_elf())
             self.assertEqual(fs.read_path("/resources.pak"), b"test-asset")

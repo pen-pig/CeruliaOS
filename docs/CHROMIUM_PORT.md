@@ -29,11 +29,18 @@ python3 tests/test_libcxx_threads.py --poll --elf temp/chromium/bin/POLL.ELF --i
 WSL 上可用同一个入口先检查、再从现有输出续编译。以下命令均从 **CeruliaOS 仓库**运行；第二个参数是独立的 Chromium 源码目录，不是 CeruliaOS 仓库。
 
 ```sh
-bash tools/build_chromium_wsl.sh check /mnt/d/MyOS/src
-bash tools/build_chromium_wsl.sh build /mnt/d/MyOS/src
+export CHROMIUM_SRC="$HOME/cerulia-modern/source-160"
+# 本机已备好的工具和离线缓存，其他机器按实际安装位置配置。
+export PATH="$HOME/cerulia-modern/pinned-tools:$HOME/cerulia-modern/python/bin:$PATH"
+export EZOS_ZIG="$HOME/cerulia-modern/zig-x86_64-linux-0.15.1/zig"
+export GOPROXY=off GOTOOLCHAIN=local
+bash tools/build_chromium_wsl.sh check "$CHROMIUM_SRC"
+bash tools/build_chromium_wsl.sh build "$CHROMIUM_SRC"
 ```
 
-如果检查确认固定版本源码已备齐，但没有 Cerulia 构建图，改用 `prepare-build`。它仅允许已匹配补丁或原始固定版本，拒绝覆盖不同的 `args.gn`，不替你拉取 Chromium。优先用拥有源码目录的普通用户。若 WSL 只使用 root，可在确认源码和构建工具可信的前提下，为单次编译命令加前缀 `CERULIA_ALLOW_ROOT=1`；脚本不会改用户、权限或 SSH 配置。日志在 `temp/chromium/wsl/`；成功打包后仍须在 QEMU 的 CeruliaOS 客体中验证 Blink、V8 和窗口。
+如果检查确认固定版本源码已备齐，但没有 Cerulia 构建图或 SDK 已删除，改用 `prepare-build`。它仅允许已匹配补丁或原始固定版本，拒绝覆盖不同的 `args.gn`，不替你拉取 Chromium。优先用拥有源码目录的普通用户。若 WSL 只使用 root，可在确认源码和构建工具可信的前提下，为单次编译命令加前缀 `CERULIA_ALLOW_ROOT=1`；脚本不会改用户、权限或 SSH 配置。
+
+清空 CeruliaOS 仓库的 `temp` 后，保留独立 Chromium 源码树的 `out/Cerulia`。WSL 入口会从构建图识别原 SDK、核对编译器及静态库，再增量编译。若旧的 `CERULIA_SDK` 与图中路径不符，先 `unset CERULIA_SDK`。新建 SDK 和日志默认分别在 `out/Cerulia/cerulia-sdk/` 和 `out/Cerulia/cerulia-logs/`。测试盘仍可重新打包，成功打包后仍须在 QEMU 的 CeruliaOS 客体中验证 Blink、V8 和窗口。
 
 在 Linux / WSL 使用独立的 Chromium `82bd795da61f0e080e53c38503a3a74e0857fc86` 工作副本（LF），按其 DEPS 备好源码、CPython、Node、Clang、Rust 及 Linux 主机工具的 x86/x64 sysroot。需要 GN、Ninja、pkg-config、NASM、GCC multilib 和 Zig 0.15.1。Dawn 生成器还需要主机 Go（本地验证使用 Go 1.26，可执行文件在 `tools/golang/linux-amd64/bin/go`）。离线构建可设置 `GOPROXY=off GOTOOLCHAIN=local`，需提前备好依赖。
 
@@ -57,6 +64,7 @@ taskset -c 0 python3 tools/build_chromium_native.py --require
 
 设置后，默认脚本运行低优先级 `ninja -j1 chrome`。目标必须是用 Cerulia 启动代码链接的静态 i386 ELF，并将 `user/chromium_abi_note.S` 编译为目标对象，直接交给最终链接。仓库的 `user/user.ld` 保留该 note 并输出 `PT_NOTE`；打包器不会给宿主浏览器补标记。默认查找 `chrome`，可用 `EZOS_CHROMIUM_ELF` 指定 GN 目录内的相对文件名。ABI 标记和 ELF 检查是打包门槛，不等于运行或安全认证。
 
+- 仅当固定版原生 Chromium **已完成构建**，且只清掉了 `temp` 时，可在同一环境运行 `python3 tools/build_chromium_native.py --build-dir "$CHROMIUM_SRC/out/Cerulia" --package-only`。此命令从现有 ELF 和资源重建测试盘，不调用 Ninja、不检查源码是否有更新、不启动虚拟机。没有 ELF 或缺少启动资源时应先续编。打包和 `--run` 使用相同的构建目录和路径格式。
 - `build_and_test.bat chromium` 或 `./build_and_test.sh chromium`：无原生配置时直接报错；有构建产物时将其放到独立 `temp/chromium/native/chromium-test.vhd` 的 `/CHROMIUM.ELF`，并附带根目录的 `.pak`、ICU、快照和 `locales/*.pak` 语言包（保留目录层级）。在 QEMU 用临时写入层启动这份数据盘，登录 root 后点桌面图标。不会改写普通 `disk.vhd` 或 VMware 的用户盘。资源清单记录每个文件的 SHA256；输入被替换后旧测试盘不会通过复用检查。不递归拷贝任意 GN 构建目录。
 - 默认运行在成功构建原生目标后也会启动挂载测试盘的 QEMU；没有配置时仍用普通系统/用户盘。build-only 和 Windows VMware 模式生成测试盘但不改变原来的系统/用户盘。物理 USB 镜像不会自动混入未验收的浏览器。
 - Windows 系统 Ninja 构建默认两项并行；可用 `EZOS_BUILD_JOBS=1` 进一步降速。原生 Chromium Ninja 默认单路。允许更多并行时可将上面最后一行改成 `EZOS_CHROMIUM_JOBS=8 taskset -c 0-7 python3 tools/build_chromium_native.py --require`（需要可用的 CPU 0–7）。仍只启动一个低优先级 Ninja，不能同时在同一个输出目录启动其他构建。

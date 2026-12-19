@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import make_ozone_cerulia_overlay as ozone
@@ -22,7 +23,7 @@ REVISIONS = {
 # Bind archive builds to the same DEPS and pristine patch inputs as Git builds.
 # This checks the files we change, not the provenance of an entire archive.
 DEPS_HASH = "593bf741b30af2e69e294bc47b8e773b97c273bf1f9f841a72a1908659244f41"
-BROWSER_INPUTS = "a13cf5fbce5ede959c8e556ac0272d6a0b0d2bd9a567b1e196009cb392d6f572"
+BROWSER_INPUTS = "dde1ad4643a5bb0f3121b5cfcdc4e6c49533eb36cb3fa17e8685339fe99a7e12"
 RUST_INPUTS = "a45dc9581ef2228e0b551a232a95131988a7aba5777888470259ff909788bdf3"
 DEPENDENCY_INPUTS = {
     "v8/src/wasm/std-object-sizes.h":
@@ -162,13 +163,49 @@ def prepare(src, action):
         raise
 
 
-def generate(src, out):
-    sdk = Path(os.environ["CERULIA_SDK"]).resolve(strict=True)
+def validate_sdk(src, sdk):
+    sdk = sdk.resolve(strict=True)
     if not (sdk / "bin/llvm-path").is_file() or not (sdk / "lib/crt.a").is_file():
         raise ValueError("Build the Chromium SDK, not the standalone Zig SDK")
     llvm = Path((sdk / "bin/llvm-path").read_text().strip())
     if not llvm.samefile(src / "third_party/llvm-build/Release+Asserts/bin"):
         raise ValueError("SDK compiler does not match this Chromium checkout")
+    return sdk
+
+
+def graph_sdk(src):
+    """Recover the SDK from the generated commands, never execute their contents."""
+    graph = src / "out/Cerulia/toolchain.ninja"
+    # GN emits direct cc/c++ commands and invokes the linker via a wrapper.
+    commands = graph.read_text(encoding="utf-8")
+    tools = re.findall(r'(?m)^  command =[ \t]*(?:[^\n]*? -- )?"(/[^"\n]+)/bin/(cc|c\+\+|link)"[ \t]',
+                       commands)
+    roots = {root for root, _ in tools}
+    if len(roots) != 1 or {tool for _, tool in tools} != {"cc", "c++", "link"}:
+        raise ValueError("Cannot identify one Cerulia SDK in the graph; use prepare-build")
+    sdk = validate_sdk(src, Path(roots.pop()))
+    for name in ("bin/header-path", "include/runtime_abi.h", "include/__external_threading",
+                 "lib/start.o", "lib/c.a", "lib/compiler_rt.a", "lib/user.ld"):
+        if not (sdk / name).is_file():
+            raise ValueError(f"Missing {sdk / name}; use prepare-build")
+    llvm = src / "third_party/llvm-build/Release+Asserts/bin"
+    for directory, names in ((sdk / "bin", ("cc", "c++", "link")),
+                             (llvm, ("clang", "clang++", "ld.lld"))):
+        for name in names:
+            if not (directory / name).is_file() or not os.access(directory / name, os.X_OK):
+                raise ValueError(f"Missing or non-executable: {directory / name}")
+    headers = Path((sdk / "bin/header-path").read_text().strip())
+    for name in ("x86-linux-musl", "generic-musl", "x86-linux-any", "any-linux-any"):
+        if not headers.is_absolute() or not (headers / name).is_dir():
+            raise ValueError(f"Missing Zig SDK headers: {headers / name}; use prepare-build")
+    override = os.environ.get("CERULIA_SDK")
+    if override and Path(override).resolve() != sdk:
+        raise ValueError(f"Graph uses {sdk}, not {override}; unset CERULIA_SDK or use prepare-build")
+    return sdk
+
+
+def generate(src, out):
+    sdk = validate_sdk(src, Path(os.environ["CERULIA_SDK"]))
     args = out / "args.gn"
     expected = (PORT / "args.gn").read_bytes()
     if args.exists() and args.read_bytes() != expected:
@@ -190,10 +227,14 @@ def generate(src, out):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "apply", "gen", "restore"))
+    parser.add_argument("action", choices=("check", "apply", "gen", "restore", "graph-sdk"))
     parser.add_argument("src", type=Path, help="dedicated Chromium src directory")
     args = parser.parse_args()
     try:
-        prepare(args.src.resolve(strict=True), args.action)
+        checkout = args.src.resolve(strict=True)
+        if args.action == "graph-sdk":
+            print(graph_sdk(checkout))
+        else:
+            prepare(checkout, args.action)
     except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{exc}\n")
