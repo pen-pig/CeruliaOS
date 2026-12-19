@@ -41,6 +41,7 @@ set "ARG=%~1"
 if /i "%ARG%"=="clean" goto clean
 if /i "%ARG%"=="vmware" goto vmware
 if /i "%ARG%"=="chromium" goto chromium
+if /i "%ARG%"=="chromium-build" goto chromium
 
 echo ============================================
 echo Building Cerulia...
@@ -58,7 +59,7 @@ call "%~dp0build_and_test_ninja.bat" vmware
 exit /b %ERRORLEVEL%
 
 :chromium
-call "%~dp0build_and_test_ninja.bat" chromium
+call "%~dp0build_and_test_ninja.bat" "%ARG%"
 exit /b %ERRORLEVEL%
 
 :build_only

@@ -1,0 +1,74 @@
+name: Full native Chromium
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cerulia-native-chromium
+  cancel-in-progress: false
+
+jobs:
+  native-chromium:
+    name: Compile, link and package full Cerulia Chromium
+    # Never schedule this job from forks/PRs. Set the runner label only after
+    # provisioning a dedicated Linux runner with enough storage and tooling.
+    if: >-
+      github.repository == 'pen-pig/CeruliaOS' &&
+      github.ref == 'refs/heads/main' &&
+      vars.CERULIA_CHROMIUM_RUNNER != ''
+    runs-on: ${{ vars.CERULIA_CHROMIUM_RUNNER }}
+    timeout-minutes: 720
+    env:
+      CHROMIUM_SRC: ${{ vars.CERULIA_CHROMIUM_SRC }}
+      CERULIA_SDK: ${{ vars.CERULIA_CHROMIUM_SDK }}
+      EZOS_PREPARE_CHROMIUM: '1'
+      EZOS_CHROMIUM_JOBS: ${{ vars.CERULIA_CHROMIUM_JOBS || '8' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Require a provisioned native build runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CHROMIUM_SRC" && test -n "$CERULIA_SDK" || {
+            echo "::error::Set CERULIA_CHROMIUM_SRC and CERULIA_CHROMIUM_SDK to dedicated paths on the Linux runner."
+            exit 1
+          }
+          [[ "$CHROMIUM_SRC" = /* && "$CERULIA_SDK" = /* ]] || {
+            echo "::error::Chromium and SDK paths must be absolute."
+            exit 1
+          }
+
+      - name: Build the real chrome target and package its native ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash build_and_test.sh chromium-build
+          test -s temp/chromium/native/chromium-test.vhd
+          test -s temp/chromium/native/native-build.json
+
+      - name: Preserve the native Chromium package
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-native-chromium
+          path: |
+            temp/chromium/native/chromium-test.vhd
+            temp/chromium/native/native-build.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Preserve compiler logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: full-native-chromium-build-log
+          path: temp/chromium/wsl/*.log
+          if-no-files-found: ignore
+          retention-days: 7
