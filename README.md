@@ -1,3 +1,6 @@
+**这是一个AI生成的项目,只是因为作者朋友一时兴起做的**
+**This is a AI generated project**
+
 # CeruliaOS · 蔚蓝
 
 Cerulia 是开发中的 32 位 x86 操作系统。BIOS 和 UEFI 加载器启动同一个 i686 内核。建议先用 QEMU 和独立的虚拟数据盘验证改动。
