@@ -52,16 +52,16 @@ jobs:
         run: |
           set -euo pipefail
           bash build_and_test.sh chromium-build
-          test -s temp/chromium/native/chromium-test.vhd
-          test -s temp/chromium/native/native-build.json
+          test -s dist/chromium/chromium.vhd
+          test -s dist/chromium/native-build.json
 
       - name: Preserve the native Chromium package
         uses: actions/upload-artifact@v4
         with:
           name: full-native-chromium
           path: |
-            temp/chromium/native/chromium-test.vhd
-            temp/chromium/native/native-build.json
+            dist/chromium/chromium.vhd
+            dist/chromium/native-build.json
           if-no-files-found: error
           retention-days: 7
 

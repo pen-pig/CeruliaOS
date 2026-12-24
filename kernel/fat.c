@@ -1179,6 +1179,16 @@ uint32_t fat_get_file_size(const char *name) {
     return de.size;
 }
 
+uint32_t fat_directory_identity(const char *path) {
+    uint32_t parent;
+    char leaf[128];
+    fat_dirent_t entry;
+    if (fat_resolve_leaf(path, &parent, leaf, sizeof(leaf)) ||
+        fat_find_entry(parent, leaf, &entry) || !entry.is_dir ||
+        entry.first_cluster < 2 || entry.first_cluster >= fi.cluster_count + 2u) return 0;
+    return entry.first_cluster;
+}
+
 int fat_stat(const char *name, uint32_t *size, uint8_t *is_dir) {
     if (!fat_type || name == 0 || size == 0 || is_dir == 0) return -1;
     uint32_t dir = 0;

@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "runtime_abi.h"
 #include "runtime_filemap.h"
 #include "runtime_pages.h"
 #include "runtime_sync.h"
@@ -134,6 +135,11 @@ int fstat(int fd, struct stat *st) {
         if (s->shared) st->st_ino = (uintptr_t)s->data;
         return done(0, 0);
     }
+    runtime_vm_share_info_t share;
+    if (fd >= 3 && !cerulia_call3(SYS_VM_SHARE_INFO, fd, (uintptr_t)&share, 0)) {
+        describe(st, share.bytes, S_IFREG | (share.flags & RUNTIME_VM_READ_ONLY ? 0400 : 0600));
+        return 0;
+    }
     if ((unsigned)fd <= 2) { describe(st, 0, S_IFCHR | 0600); return 0; }
     // Only the leader can access ordinary, mutable kernel file handles.
     off_t pos = lseek(fd, 0, SEEK_CUR);
@@ -196,6 +202,16 @@ int cerulia_create_shared_memory(size_t size, int *readonly_fd) {
     return done(-1, error);
 }
 
+int asset_export_shared_fd(int fd) {
+    if (!is_asset(fd)) { errno = EBADF; return -1; }
+    lock_files();
+    snapshot *s = files[fd - ASSET_FIRST];
+    if (!s || !s->shared) return done(-1, EOPNOTSUPP);
+    int result = cerulia_call3(SYS_VM_SHARE_EXPORT, (uintptr_t)s->data, padded(s->size),
+                             writable[fd - ASSET_FIRST] ? 0 : RUNTIME_VM_READ_ONLY);
+    return done(result, result < 0 ? EMFILE : 0);
+}
+
 int asset_open(const char *name) {
     struct stat st;
     if (stat(name, &st)) return -1;
@@ -226,7 +242,35 @@ int asset_close(int fd) {
     return done(0, 0);
 }
 int fcntl(int fd, int op, ...) {
-    if (!is_asset(fd)) { errno = ENOTSUP; return -1; }
+    if (!is_asset(fd)) {
+        int flags = cerulia_call3(SYS_LOCAL_STREAM_CONTROL, fd, RUNTIME_STREAM_GET_FLAGS, 0);
+        if (flags < 0) { errno = ENOTSUP; return -1; }
+        if (op == F_GETFL) return O_RDWR | (flags & RUNTIME_STREAM_NONBLOCK ? O_NONBLOCK : 0);
+        if (op == F_GETFD) return flags & RUNTIME_STREAM_CLOEXEC ? FD_CLOEXEC : 0;
+        if (op != F_SETFL && op != F_SETFD && op != F_DUPFD && op != F_DUPFD_CLOEXEC) {
+            errno = ENOTSUP; return -1;
+        }
+        va_list args;
+        va_start(args, op);
+        int value = va_arg(args, int);
+        va_end(args);
+        unsigned command;
+        if (op == F_SETFL) {
+            if (value & ~(O_ACCMODE | O_NONBLOCK)) { errno = EINVAL; return -1; }
+            command = RUNTIME_STREAM_SET_NONBLOCK;
+            value = value & O_NONBLOCK ? RUNTIME_STREAM_NONBLOCK : 0;
+        } else if (op == F_SETFD) {
+            if (value & ~FD_CLOEXEC) { errno = EINVAL; return -1; }
+            command = RUNTIME_STREAM_SET_CLOEXEC;
+            value = value & FD_CLOEXEC ? RUNTIME_STREAM_CLOEXEC : 0;
+        } else {
+            if (value < 0) { errno = EINVAL; return -1; }
+            command = op == F_DUPFD ? RUNTIME_STREAM_DUP : RUNTIME_STREAM_DUP_CLOEXEC;
+        }
+        int rc = cerulia_call3(SYS_LOCAL_STREAM_CONTROL, fd, command, (unsigned)value);
+        if (rc < 0) { errno = rc == -2 ? EMFILE : EBADF; return -1; }
+        return rc;
+    }
     lock_files();
     snapshot *s = files[fd - ASSET_FIRST];
     if (!s) return done(-1, EBADF);
@@ -266,6 +310,22 @@ off_t asset_seek(int fd, off_t offset, int whence) {
     return done(s->position, 0);
 }
 void *asset_map(int fd, off_t offset, size_t length, int prot, int flags) {
+    runtime_vm_share_info_t share;
+    if (!is_asset(fd) && fd >= 3 &&
+        !cerulia_call3(SYS_VM_SHARE_INFO, fd, (uintptr_t)&share, 0)) {
+        if (offset || !length || length > share.bytes || padded(length) != share.bytes ||
+            flags != MAP_SHARED || (prot != PROT_READ && prot != (PROT_READ | PROT_WRITE))) {
+            errno = EOPNOTSUPP;
+            return MAP_FAILED;
+        }
+        if ((share.flags & RUNTIME_VM_READ_ONLY) && (prot & PROT_WRITE)) {
+            errno = EACCES;
+            return MAP_FAILED;
+        }
+        int result = cerulia_call3(SYS_VM_SHARE_MAP, fd, prot == PROT_READ ? RUNTIME_VM_READ_ONLY : 0, 0);
+        if (result < 0) { errno = EIO; return MAP_FAILED; }
+        return (void *)(uintptr_t)result;
+    }
     if (!is_asset(fd) || (flags != MAP_PRIVATE && flags != MAP_SHARED) ||
         (prot != PROT_READ && prot != (PROT_READ | PROT_WRITE))) {
         errno = ENOTSUP;

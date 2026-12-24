@@ -43,6 +43,8 @@ if errorlevel 1 (
     exit /b 1
 )
 
+if /i "%~1"=="chromium" goto :chromium
+
 rem ---- ensure data disk ----
 if not exist "disk.vhd" (
     echo [INFO] disk.vhd missing, regenerating with gen_diskimg.py...
@@ -56,4 +58,12 @@ if not exist "disk.vhd" (
 
 echo [INFO] Booting Cerulia in QEMU...
 qemu-system-x86_64 -icount shift=auto -vga std -m 128 -drive format=raw,file=os-image.bin -drive format=raw,file=disk.vhd
-endlocal
+exit /b %ERRORLEVEL%
+
+:chromium
+if not exist "chromium\chromium.vhd" (
+    echo [ERROR] This archive does not contain the Chromium data disk.
+    exit /b 1
+)
+qemu-system-x86_64 -m 1024 -cpu max -vga std -drive format=raw,file=os-image.bin,snapshot=on -drive format=raw,file=chromium/chromium.vhd,snapshot=on -netdev user,id=n0 -device e1000,netdev=n0
+exit /b %ERRORLEVEL%

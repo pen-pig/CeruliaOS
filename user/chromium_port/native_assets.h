@@ -2,6 +2,8 @@
 #define CERULIA_NATIVE_ASSETS_H
 #include <sys/types.h>
 
+int asset_export_shared_fd(int fd);
+
 // Kernel fds, urandom, immutable snapshots, then event descriptors.
 enum { ASSET_FIRST = 96, ASSET_END = 256 };
 static inline int is_asset(int fd) { return fd >= ASSET_FIRST && fd < ASSET_END; }

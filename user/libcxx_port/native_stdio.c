@@ -205,3 +205,19 @@ int wctomb(char *s, wchar_t wc) {
     s[0] = c | (n==1 ? 0 : n==2 ? 0xc0 : n==3 ? 0xe0 : 0xf0);
     return n;
 }
+
+
+#undef putc
+int putc(int c, FILE *stream) {
+    return fputc(c, stream);
+}
+
+void perror(const char *prefix) {
+    int saved = errno;
+    const char *message = strerror(saved);
+    if (prefix && *prefix)
+        fprintf(stderr, "%s: %s\n", prefix, message);
+    else
+        fprintf(stderr, "%s\n", message);
+    errno = saved;
+}

@@ -54,6 +54,7 @@ static unsigned long btn_trans_cnt = 0;    /* 按键变迁总次数（探针可�
 static void mouse_set_buttons(int b) {
     b &= 0x07;
     if (b == mouse_buttons) return;
+    session_note_input();
     btn_trans_cnt++;            /* 按键变迁次数（探针用来核对"点击是否被吞"） */
     btn_ev_q[btn_ev_tail].prev = mouse_buttons;
     btn_ev_q[btn_ev_tail].buttons = b;
@@ -125,6 +126,7 @@ int mouse_get_sensitivity(void) {
 
 /* 滚轮环形缓冲：满了就丢弃最旧的事件（绝不覆盖未读数据，也绝不阻塞） */
 static void wheel_push(int z) {
+    if (z) session_note_input();
     int next = (wheel_end + 1) % MOUSE_WHEEL_BUF_SIZE;
     if (next == wheel_start) return;      /* 满：丢 */
     wheel_buf[wheel_end] = z;
@@ -132,6 +134,7 @@ static void wheel_push(int z) {
 }
 
 static void mouse_accumulate(int dx, int dy) {
+    if (dx || dy) session_note_input();
     dx = (int)((dx * mouse_speed) / 256);
     dy = (int)((dy * mouse_speed) / 256);
     mouse_x += dx;
@@ -534,8 +537,11 @@ void mouse_inject_report(int dx, int dy, int buttons, int dz) {
 void mouse_inject_absolute(unsigned x,unsigned y,int buttons,int dz) {
     if (x>32767 || y>32767 || GFX_W<1 || GFX_H<1)return;
     uint32_t flags=irq_save_disable();
-    mouse_x=(int)((x*(GFX_W-1)+16383)/32767);
-    mouse_y=(int)((y*(GFX_H-1)+16383)/32767);
+    int nx=(int)((x*(GFX_W-1)+16383)/32767);
+    int ny=(int)((y*(GFX_H-1)+16383)/32767);
+    if (nx != mouse_x || ny != mouse_y) session_note_input();
+    mouse_x=nx;
+    mouse_y=ny;
     usb_buttons=buttons;
     mouse_set_buttons(usb_buttons|ps2_buttons);
     pkt_cnt++;

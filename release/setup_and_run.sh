@@ -26,6 +26,17 @@ if ! command -v "$QEMU" >/dev/null 2>&1; then
     fi
 fi
 
+if [[ "${1:-}" == chromium ]]; then
+    test -f chromium/chromium.vhd || {
+        echo "[ERROR] This archive does not contain the Chromium data disk." >&2
+        exit 1
+    }
+    exec "$QEMU" -m 1024 -cpu max -vga std \
+        -drive format=raw,file=os-image.bin,snapshot=on \
+        -drive format=raw,file=chromium/chromium.vhd,snapshot=on \
+        -netdev user,id=n0 -device e1000,netdev=n0
+fi
+
 if [ ! -f "disk.vhd" ]; then
     echo "[INFO] disk.vhd missing, regenerating with gen_diskimg.py..."
     (command -v python3 >/dev/null 2>&1 && python3 gen_diskimg.py disk.vhd) \

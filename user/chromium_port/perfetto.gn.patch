@@ -37,3 +37,16 @@ diff --git a/include/perfetto/base/thread_utils.h b/include/perfetto/base/thread
  #elif PERFETTO_BUILDFLAG(PERFETTO_OS_NACL)
  using PlatformThreadId = pid_t;
  inline PlatformThreadId GetThreadId() {
+diff --git a/src/tracing/BUILD.gn b/src/tracing/BUILD.gn
+--- a/src/tracing/BUILD.gn
++++ b/src/tracing/BUILD.gn
+@@ -109,6 +109,9 @@
+     "track_event_state_tracker.cc",
+     "virtual_destructors.cc",
+   ]
++  if (is_cerulia) {
++    sources += [ "platform_fake.cc" ]
++  }
+   assert_no_deps = [ "service" ]
+   if (enable_perfetto_ipc) {
+     assert_no_deps += [

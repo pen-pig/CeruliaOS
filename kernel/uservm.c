@@ -1,5 +1,6 @@
 /* Native anonymous memory. Page tables are private even for a shared
- * allocation. Sharing is inherited, never granted by a user-visible ID. */
+ * allocation. Sharing is inherited or granted through a kernel descriptor,
+ * never through a user-visible object ID. */
 #include "uservm.h"
 #include "fs.h"
 #include "paging.h"
@@ -186,6 +187,58 @@ int uservm_alias(uservm_t *vm, uint32_t pd, uint32_t src, uint32_t bytes, uint32
         return (int)base;
     }
     return -1;
+}
+
+int uservm_export_share(uservm_t *vm, uint32_t src, uint32_t bytes, uint32_t flags,
+                        uservm_region_t *cap) {
+    if (!bytes || ((src | bytes) & (PAGE_SIZE - 1u)) || (flags & ~RUNTIME_VM_READ_ONLY))
+        return -1;
+    for (unsigned i = 0; i < USERVM_REGIONS; ++i) {
+        const uservm_region_t *r = &vm->regions[i];
+        if (!r->shared || src < r->base) continue;
+        uint32_t offset = src - r->base, size = r->pages * PAGE_SIZE;
+        if (offset >= size) continue;
+        if (bytes > size - offset ||
+            ((r->flags & RUNTIME_VM_READ_ONLY) && !(flags & RUNTIME_VM_READ_ONLY))) return -1;
+        shared_hold(r->shared);
+        *cap = (uservm_region_t){0, bytes / PAGE_SIZE, flags, r->frames,
+                                 r->shared, r->first_page + offset / PAGE_SIZE};
+        return 0;
+    }
+    return -1;
+}
+
+int uservm_map_share(uservm_t *vm, uint32_t pd, const uservm_region_t *cap,
+                     uint32_t flags) {
+    if (!cap->shared || !cap->pages || (flags & ~RUNTIME_VM_READ_ONLY) ||
+        ((cap->flags & RUNTIME_VM_READ_ONLY) && !(flags & RUNTIME_VM_READ_ONLY))) return -1;
+    uservm_region_t *view = empty_region(vm);
+    uint32_t base = view ? find_gap(vm, pd, cap->pages * PAGE_SIZE, PAGE_SIZE, 0) : 0;
+    if (!base || prepare_tables(vm, pd, base, cap->pages)) return -1;
+    shared_hold(cap->shared);
+    *view = *cap;
+    view->base = base;
+    view->flags = flags ? RUNTIME_VM_READ_ONLY | REGION_FIXED_RO : 0;
+    set_pages(vm, view, 1);
+    paging_switch_cr3(pd);
+    return (int)base;
+}
+
+void uservm_share_hold(const uservm_region_t *cap) { shared_hold(cap->shared); }
+void uservm_share_drop(const uservm_region_t *cap) { release_pages(cap); }
+
+uint32_t uservm_count_resident_pages(const uservm_t *vm) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < USERVM_TABLES; ++i) {
+        const uint32_t *table = (const uint32_t *)vm->pt[i];
+        if (!table) continue;
+        for (uint32_t j = 0; j < TABLE_PAGES; ++j) {
+            uint32_t entry = table[j];
+            if ((entry & VM_HIDDEN) ||
+                (entry & (PTE_P | PTE_US)) == (PTE_P | PTE_US)) ++count;
+        }
+    }
+    return count;
 }
 
 static int file_sink(void *ctx, uint32_t offset, const uint8_t *src, uint32_t size) {

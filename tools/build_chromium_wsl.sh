@@ -76,5 +76,5 @@ else
   [[ "$state" == prepared && -f "$out/build.ninja" ]] || die 'no prepared native graph; use prepare-build after reviewing the source'
   resume_sdk
 fi
-"${native[@]}"
+EZOS_CHROMIUM_JOBS=${EZOS_CHROMIUM_JOBS:-10} "${native[@]}"
 printf '%s\n' 'Native ELF packaged. Chromium has not yet been boot-tested in CeruliaOS.'

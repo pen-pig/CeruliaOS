@@ -35,22 +35,43 @@ if errorlevel 1 (
 rem Ninja rules also invoke python; use the same validated interpreter there.
 for %%P in ("%PYEXE%") do set "PATH=%%~dpP;%PATH%"
 
-rem Build the configured browser before touching the OS or VM. A normal build
-rem still works without a Cerulia GN target; chromium mode requires one.
+rem Build or package Chromium before touching the OS or VM. Also accept an
+rem existing native package produced by WSL, without running Windows Ninja
+rem against a Linux-generated graph.
+set "CHROMIUM_RUN="
 if "%EZOS_SKIP_CHROMIUM%"=="1" (
     if "%REQUIRE_CHROMIUM%"=="1" (
         echo [ERROR] full Chromium was requested but EZOS_SKIP_CHROMIUM=1.
         exit /b 1
     )
+) else if defined EZOS_CHROMIUM_OUT (
+    "%PYEXE%" -u tools\build_chromium_native.py --require
+    if errorlevel 1 exit /b 1
+    set "CHROMIUM_RUN=--run"
+) else if defined EZOS_CHROMIUM_WSL_OUT (
+    call :package_wsl
+    if errorlevel 1 exit /b 1
+    set "CHROMIUM_RUN=--run-package"
+) else if exist "dist\chromium\native-build.json" (
+    set "CHROMIUM_RUN=--run-package"
+) else if exist "dist\chromium\chromium.vhd" (
+    echo [ERROR] Chromium disk has no manifest. Repackage it from the native build.
+    exit /b 1
 ) else (
     if "%REQUIRE_CHROMIUM%"=="1" (
-        "%PYEXE%" -u tools\build_chromium_native.py --require
-    ) else (
-        "%PYEXE%" -u tools\build_chromium_native.py
+        echo [ERROR] No native Chromium configured. Set EZOS_CHROMIUM_OUT or EZOS_CHROMIUM_WSL_OUT.
+        exit /b 1
     )
-    if errorlevel 1 exit /b 1
+    echo [Chromium native] No configured build or test package; building the OS only.
 )
 
+rem For non-QEMU modes verify reused packages here rather than at VM launch.
+if "%CHROMIUM_RUN%"=="--run-package" (
+    if "%BUILD_ONLY%"=="1" call :check_chromium_package
+    if /i "%~1"=="chromium-build" call :check_chromium_package
+    if /i "%~1"=="vmware" call :check_chromium_package
+    if errorlevel 1 exit /b 1
+)
 if /i "%~1"=="chromium-build" exit /b 0
 
 rem Catch incomplete checkouts before Ninja reports a generated file missing.
@@ -123,7 +144,7 @@ if "%BUILD_ONLY%"=="1" (
     echo [build-only] build done: os-image.bin
     exit /b 0
 )
-if defined EZOS_CHROMIUM_OUT if not "%EZOS_SKIP_CHROMIUM%"=="1" goto chromium
+if defined CHROMIUM_RUN goto chromium
 echo [parallel] ninja -j%NINJA_JOBS% building and launching QEMU...
 "%NINJA%" -f "%~dp0build_auto.ninja" -j%NINJA_JOBS% run
 set "RUN_RC=%ERRORLEVEL%"
@@ -133,11 +154,23 @@ exit /b %RUN_RC%
 :chromium
 "%NINJA%" -f "%~dp0build_auto.ninja" -j%NINJA_JOBS% os-image.bin
 if errorlevel 1 exit /b 1
-"%PYEXE%" -u tools\build_chromium_native.py --run
+"%PYEXE%" -u tools\build_chromium_native.py %CHROMIUM_RUN%
 set "RUN_RC=%ERRORLEVEL%"
 if "%CHROMIUM_ONLY%"=="0" pause
 exit /b %RUN_RC%
 
 :vmware
 "%NINJA%" -f "%~dp0build_auto.ninja" -j%NINJA_JOBS% vmware
+exit /b %ERRORLEVEL%
+
+:package_wsl
+if defined EZOS_CHROMIUM_WSL_DISTRO (
+    wsl.exe -d "%EZOS_CHROMIUM_WSL_DISTRO%" -- python3 -u tools/build_chromium_native.py --package-only --build-dir "%EZOS_CHROMIUM_WSL_OUT%"
+) else (
+    wsl.exe -- python3 -u tools/build_chromium_native.py --package-only --build-dir "%EZOS_CHROMIUM_WSL_OUT%"
+)
+exit /b %ERRORLEVEL%
+
+:check_chromium_package
+"%PYEXE%" -u tools\build_chromium_native.py --check-package
 exit /b %ERRORLEVEL%

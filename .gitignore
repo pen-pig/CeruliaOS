@@ -50,6 +50,9 @@ comp_err.txt
 *.out
 temp/*
 !temp/gen_diskimg.py
+/dist/chromium/
+/dist/EZOS-*.zip
+/dist/EZOS-*.zip.sha256
 tmp/
 *.tmp
 *.temp

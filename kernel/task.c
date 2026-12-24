@@ -215,6 +215,7 @@ int task_create(const char *name, void (*fn)(void *), void *arg) {
     t->word_wait_flags = 0;
     t->pin_low = t->pin_high = 0;
     t->file_reads = t->closing = 0;
+    t->claimed_directory = 0;
     t->exit_code  = 0;
     t->user_stack_phys = 0;
     t->user_stack_pages = 0;
@@ -279,6 +280,11 @@ int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
     t->switches   = 0;
     t->cr3        = pd_phys;
     t->is_user    = 1;
+    task_t *creator = &g_tasks[g_current];
+    if (creator->thread_owner) creator = creator->thread_owner;
+    t->parent_pid = creator->is_user ? creator->pid : 0;
+    t->started_ms = pit_monotonic_ms();
+    t->cpu_ms = 0;
     t->web        = 0;
     t->fpu_saved  = 0;
     memset(&t->vm, 0, sizeof(t->vm));
@@ -290,6 +296,7 @@ int task_create_process(const char *name, uint32_t entry, uint32_t user_esp,
     t->word_wait_flags = 0;
     t->pin_low = t->pin_high = 0;
     t->file_reads = t->closing = 0;
+    t->claimed_directory = 0;
     t->exit_code  = 0;
     t->user_stack_phys = 0;
     t->user_stack_pages = 0;
@@ -402,6 +409,7 @@ static void task_clear_user_slot(task_t *t) {
     t->word_wait_flags = 0;
     t->pin_low = t->pin_high = 0;
     t->file_reads = t->closing = 0;
+    t->claimed_directory = 0;
     t->name[0] = '\0';
 }
 
@@ -602,6 +610,9 @@ int task_fork(void *syscall_frame) {
     c->switches   = 0;
     c->cr3        = pd_phys;
     c->is_user    = 1;
+    c->parent_pid = parent->pid;
+    c->started_ms = pit_monotonic_ms();
+    c->cpu_ms     = 0;
     c->web        = 0;
     c->tls_base   = parent->tls_base;
     c->tls_bytes  = parent->tls_bytes;
@@ -611,6 +622,7 @@ int task_fork(void *syscall_frame) {
     c->word_wait_flags = 0;
     c->pin_low = c->pin_high = 0;
     c->file_reads = c->closing = 0;
+    c->claimed_directory = 0;
     /* The parent's live registers are not necessarily in parent->fpu:
      * fork returns with identical floating-point state in both tasks. */
     c->fpu_saved  = fpu_available();
@@ -723,6 +735,11 @@ int task_stack_first_bad(void) {
 
 void task_timer_tick(void) {
     if (!g_ready) return;
+    task_t *running = &g_tasks[g_current];
+    if (running->state == TASK_RUNNING && running->is_user) {
+        task_t *leader = running->thread_owner ? running->thread_owner : running;
+        ++leader->cpu_ms;
+    }
     uint32_t now = g_pit_ticks;
     for (uint32_t i = 0; i < MAX_TASKS; i++) {
         task_t *t = &g_tasks[i];
@@ -1009,6 +1026,75 @@ void task_unlock(void) {
 /* ---------- 查询 ---------- */
 
 task_t *task_current(void) { return g_ready ? &g_tasks[g_current] : 0; }
+
+int task_directory_claimed(uint32_t directory) {
+    uint32_t flags = irq_save_disable();
+    int found = 0;
+    for (uint32_t i = 0; g_ready && i < sizeof(g_tasks) / sizeof(g_tasks[0]); i++) {
+        const task_t *t = &g_tasks[i];
+        if (t->state != TASK_UNUSED && t->state != TASK_ZOMBIE &&
+            t->claimed_directory &&
+            (!directory || t->claimed_directory == directory)) {
+            found = 1;
+            break;
+        }
+    }
+    irq_restore(flags);
+    return found;
+}
+
+int task_claim_directory(task_t *owner, uint32_t directory) {
+    if (!owner || owner != task_current() || !owner->is_user || owner->thread_owner ||
+        !owner->pd_phys || owner->closing) return -1;
+    if (!directory || owner->claimed_directory == directory) {
+        owner->claimed_directory = directory;
+        return 0;
+    }
+    if (owner->claimed_directory) return -1;
+    if (task_directory_claimed(directory)) return -2;
+    owner->claimed_directory = directory;
+    return 0;
+}
+
+/* Caller checks and all access to the returned task stay under the IRQ gate. */
+static task_t *task_observable_process(task_t *caller, uint32_t pid) {
+    if (!caller || !caller->is_user || caller->thread_owner) return 0;
+    task_t *target = !pid || pid == caller->pid ? caller : task_find((int)pid);
+    if (!target || !target->is_user || target->thread_owner ||
+        (target != caller && target->parent_pid != caller->pid)) return 0;
+    return target;
+}
+
+int task_process_info(task_t *caller, uint32_t pid, uint32_t *parent_pid,
+                      uint64_t *started_ms, uint64_t *cpu_ms) {
+    uint32_t flags = irq_save_disable();
+    task_t *target = task_observable_process(caller, pid);
+    if (!target) {
+        irq_restore(flags);
+        return -1;
+    }
+    *parent_pid = target->parent_pid;
+    *started_ms = target->started_ms;
+    *cpu_ms = target->cpu_ms;
+    const int result = (int)target->pid;
+    irq_restore(flags);
+    return result;
+}
+
+int task_process_rss_pages(task_t *caller, uint32_t pid, uint32_t *pages) {
+    uint32_t flags = irq_save_disable();
+    task_t *target = task_observable_process(caller, pid);
+    if (!target || !target->pd_phys || target->closing || target->state == TASK_ZOMBIE) {
+        irq_restore(flags);
+        return -1;
+    }
+    uint32_t n = target->user_stack_pages + uservm_count_resident_pages(&target->vm);
+    for (uint32_t i = 0; i < target->img.nseg; ++i)
+        n += target->img.seg[i].pages;
+    *pages = n;
+    irq_restore(flags);
+    return 0;
+}
 const task_t *task_table(uint32_t *out_count) {
     if (out_count) *out_count = MAX_TASKS;
     return g_tasks;

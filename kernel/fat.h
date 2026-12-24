@@ -63,4 +63,6 @@ const char *fat_cwd_path(void);
 uint32_t fat_count_used_clusters(void);
 uint32_t fat_get_file_clusters(const char *name);
 
+uint32_t fat_directory_identity(const char *path);
+
 #endif

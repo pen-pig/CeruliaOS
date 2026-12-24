@@ -4627,7 +4627,10 @@ static int gw_session_dialog(int mode)
     mouse_btn_ev_flush();
     int last_bt = mouse_get_buttons() & 1;
     keyboard_set_private_input(1);
-    if (mode == GW_SESSION_LOCK) serial_write("DESKTOP: locked\n");
+    if (mode == GW_SESSION_LOCK) {
+        session_set_locked(1);
+        serial_write("DESKTOP: locked\n");
+    }
     if (mode == GW_SESSION_SIGNIN) serial_write("DESKTOP: sign-in\n");
     for (;;) {
         if (retry_at && (int32_t)(g_pit_ticks - retry_at) >= 0) {
@@ -4745,7 +4748,10 @@ static int gw_session_dialog(int mode)
     keyboard_discard_boot_input();
     mouse_btn_ev_flush();
     gw_cursor_bg_valid = 0;
-    if (ok && mode == GW_SESSION_LOCK) serial_write("DESKTOP: unlocked\n");
+    if (ok && mode == GW_SESSION_LOCK) {
+        session_set_locked(0);
+        serial_write("DESKTOP: unlocked\n");
+    }
     if (ok && mode == GW_SESSION_SIGNIN) serial_write("DESKTOP: signed in\n");
     return ok;
 }

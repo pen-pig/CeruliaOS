@@ -23,6 +23,39 @@ uint64_t pit_monotonic_ms(void) {
     return now;
 }
 
+static uint64_t cpu_user_ms, cpu_kernel_ms, cpu_idle_ms;
+void cpu_sample_snapshot(uint64_t *user, uint64_t *kernel, uint64_t *idle) {
+    uint32_t flags = irq_save_disable();
+    *user = cpu_user_ms;
+    *kernel = cpu_kernel_ms;
+    *idle = cpu_idle_ms;
+    irq_restore(flags);
+}
+
+static uint64_t session_last_input_ms;
+static uint32_t session_locked;
+
+void session_note_input(void) {
+    uint32_t flags = irq_save_disable();
+    session_last_input_ms = pit_monotonic_ms();
+    irq_restore(flags);
+}
+
+void session_set_locked(int locked) {
+    uint32_t flags = irq_save_disable();
+    session_locked = locked != 0;
+    session_last_input_ms = pit_monotonic_ms();
+    irq_restore(flags);
+}
+
+uint64_t session_idle_ms(uint32_t *locked) {
+    uint32_t flags = irq_save_disable();
+    *locked = session_locked;
+    uint64_t idle = session_locked ? 0 : pit_monotonic_ms() - session_last_input_ms;
+    irq_restore(flags);
+    return idle;
+}
+
 /* IRQ 上下文标志：irq0/irq11 等处理器入口 ++、收尾 --。
  * -- 必须在 schedule() 之前：schedule 把当前任务帧冻结在被中断任务的
  * 栈上切走，切来的任务若看到虚高的标志，会把非 IRQ 上下文误判成 IRQ
@@ -44,6 +77,10 @@ void pit_init(void) {
 void irq0_handler(uint32_t saved_cs) {
     g_in_irq++;
     if (++g_pit_ticks == 0) ++g_pit_epoch;
+    const task_t *sampled = task_current();
+    if ((saved_cs & 3u) == 3u) ++cpu_user_ms;
+    else if (sampled && sampled->state == TASK_BLOCKED) ++cpu_idle_ms;
+    else ++cpu_kernel_ms;
     outb(0x20, 0x20);   /* 主 PIC EOI（必须在 schedule 之前） */
     task_timer_tick();  /* 唤醒定时睡眠到期的任务（置 READY 后再切换） */
     net_tick();         /* TCP 重传定时器，内部按 100ms 步进 */

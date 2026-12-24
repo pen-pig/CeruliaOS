@@ -27,6 +27,7 @@ case "$mode" in
 esac
 
 require_chromium=${EZOS_REQUIRE_CHROMIUM:-0}
+chromium_run=
 if [[ "$mode" == chromium || "$mode" == chromium-build ]]; then require_chromium=1; fi
 if [[ "${EZOS_SKIP_CHROMIUM:-}" == 1 ]]; then
     if [[ "$require_chromium" == 1 ]]; then
@@ -45,6 +46,15 @@ else
         fi
         bash tools/build_chromium_wsl.sh "$native_mode" "$src"
         export EZOS_CHROMIUM_OUT="$src/out/Cerulia"
+        chromium_run=--run
+    elif [[ -n "${EZOS_CHROMIUM_OUT:-}" ]]; then
+        "$PYTHON" -u tools/build_chromium_native.py --require
+        chromium_run=--run
+    elif [[ -e dist/chromium/native-build.json || -e dist/chromium/chromium.vhd ]]; then
+        chromium_run=--run-package
+        if [[ "$mode" != chromium && "$mode" != run ]]; then
+            "$PYTHON" -u tools/build_chromium_native.py --check-package
+        fi
     elif [[ "$require_chromium" == 1 ]]; then
         "$PYTHON" -u tools/build_chromium_native.py --require
     else
@@ -55,9 +65,8 @@ else
 fi
 bash ci/build.sh
 
-if [[ "$mode" == chromium ||
-      ( "$mode" == run && ${EZOS_SKIP_CHROMIUM:-} != 1 && -n "${EZOS_CHROMIUM_OUT:-}" ) ]]; then
-    exec "$PYTHON" -u tools/build_chromium_native.py --run
+if [[ -n "$chromium_run" && ( "$mode" == chromium || "$mode" == run ) ]]; then
+    exec "$PYTHON" -u tools/build_chromium_native.py "$chromium_run"
 fi
 if [[ "$mode" != run ]]; then
     echo "[build-only] Built os-image.bin and usb-image.bin."

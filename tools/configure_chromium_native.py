@@ -23,7 +23,7 @@ REVISIONS = {
 # Bind archive builds to the same DEPS and pristine patch inputs as Git builds.
 # This checks the files we change, not the provenance of an entire archive.
 DEPS_HASH = "593bf741b30af2e69e294bc47b8e773b97c273bf1f9f841a72a1908659244f41"
-BROWSER_INPUTS = "78ae7e02021706dd27a15faf449ac3fd03ede4e18d86dc85a03c7c5d30f5bd83"
+BROWSER_INPUTS = "266c55953f47f442afb8aebe678db258765c315302d8acdd67293171ba7decd7"
 RUST_INPUTS = "a45dc9581ef2228e0b551a232a95131988a7aba5777888470259ff909788bdf3"
 DEPENDENCY_INPUTS = {
     "v8/src/wasm/wasm-objects.cc":

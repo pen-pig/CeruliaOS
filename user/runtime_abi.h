@@ -168,6 +168,123 @@ typedef struct {
 /* EBX=absolute path, ECX=EDX=0. Uses volume and user access rules.
  * -2 permission denied, -3 already exists, -1 other failure. */
 #define SYS_CREATE_DIR 81u
+/* EBX=pid (0 for self), ECX=writable runtime_process_info_t*, EDX=0.
+ * A process can query its own group or its direct child processes, not
+ * kernel tasks or unrelated user processes. started_ms is boot-relative;
+ * cpu_ms is the group's accumulated scheduled PIT ticks in milliseconds. */
+#define SYS_PROCESS_INFO 82u
+#define RUNTIME_CAP_PROCESS_INFO 0x1000000u
+typedef struct {
+    unsigned int pid, parent_pid;
+    unsigned long long started_ms, cpu_ms;
+} runtime_process_info_t;
+/* EBX=absolute executable path, ECX=packed NUL-terminated argv including
+ * argv[0], EDX=byte count. Returns child PID or a negative error.
+ * Starts a new address space with only the default standard descriptors.
+ * This is not a sandbox or a descriptor inheritance mechanism. */
+#define SYS_PROCESS_SPAWN 83u
+#define RUNTIME_CAP_PROCESS_SPAWN 0x2000000u
+#define RUNTIME_SPAWN_PATH_BYTES 256u
+#define RUNTIME_SPAWN_ARG_BYTES 4096u
+#define RUNTIME_SPAWN_ARG_MAX 96u
+/* Like SYS_PROCESS_SPAWN, but ECX points to this fixed-width request and EDX
+ * must be zero. Only explicit pipe or local-stream endpoints can be inherited, at a free
+ * child descriptor >= 3. Unlisted descriptors are not inherited. */
+#define SYS_PROCESS_SPAWN_PIPE 84u
+#define RUNTIME_CAP_SPAWN_PIPE 0x4000000u
+#define RUNTIME_SPAWN_MAP_MAX 8u
+typedef struct {
+    unsigned int source_fd, child_fd;
+} runtime_spawn_fd_t;
+typedef struct {
+    unsigned int argv_addr, argv_bytes, map_count;
+    runtime_spawn_fd_t map[RUNTIME_SPAWN_MAP_MAX];
+} runtime_spawn_request_t;
+/* Local, connected bidirectional byte stream. No addresses or SCM_RIGHTS.
+ * PAIR: EBX=writable int[2], ECX=RUNTIME_STREAM_* flags, EDX=0.
+ * READY: EBX=local pipe/stream fd, ECX=EDX=0; returns readiness bits. */
+#define SYS_LOCAL_STREAM_PAIR 85u
+#define SYS_LOCAL_STREAM_READY 86u
+#define RUNTIME_CAP_LOCAL_STREAM 0x8000000u
+#define RUNTIME_STREAM_NONBLOCK 1u
+#define RUNTIME_STREAM_CLOEXEC 2u
+#define RUNTIME_STREAM_READABLE 1u
+#define RUNTIME_STREAM_WRITABLE 2u
+#define RUNTIME_STREAM_HANGUP 4u
+#define RUNTIME_STREAM_ERROR 8u
+#define RUNTIME_STREAM_DUPLEX 16u /* local stream rather than one-way pipe */
+#define RUNTIME_STREAM_AGAIN (-11)
+#define RUNTIME_STREAM_BROKEN_PIPE (-32)
+/* Non-sleeping I/O on a local duplex endpoint, usable by group workers.
+ * EBX=fd, ECX=user buffer, EDX=byte count. These calls cannot read files,
+ * use terminal descriptors, or modify a descriptor table. */
+#define SYS_LOCAL_STREAM_TRY_READ 87u
+#define SYS_LOCAL_STREAM_TRY_WRITE 88u
+#define RUNTIME_CAP_LOCAL_STREAM_TRY_IO 0x10000000u
+/* EBX=local duplex fd, ECX=writable runtime_stream_state_t*, EDX=0.
+ * identity is stable across explicit inheritance and never reused in a boot. */
+#define SYS_LOCAL_STREAM_STATE 89u
+typedef struct {
+    unsigned int identity, ready;
+} runtime_stream_state_t;
+/* EBX=duplex fd, ECX=operation, EDX=value.
+ * NONBLOCK is shared by aliases; CLOEXEC is per descriptor. */
+#define SYS_LOCAL_STREAM_CONTROL 90u
+#define RUNTIME_STREAM_GET_FLAGS 0u
+#define RUNTIME_STREAM_SET_NONBLOCK 1u
+#define RUNTIME_STREAM_SET_CLOEXEC 2u
+#define RUNTIME_STREAM_DUP 3u
+#define RUNTIME_STREAM_DUP_CLOEXEC 4u
+/* One in-flight ancillary group per local stream direction. One-way pipe
+ * endpoints and explicit shared-memory capabilities may be transferred.
+ * Local streams cannot be queued inside themselves or form cycles. */
+#define SYS_LOCAL_STREAM_SEND_RIGHTS 91u
+#define SYS_LOCAL_STREAM_RECV_RIGHTS 92u
+#define RUNTIME_CAP_LOCAL_PIPE_RIGHTS 0x20000000u
+#define RUNTIME_STREAM_MAX_RIGHTS 4u
+#define RUNTIME_STREAM_NO_FDS (-24)
+typedef struct {
+    unsigned int data_addr, data_bytes, fd_count;
+    unsigned int fds[RUNTIME_STREAM_MAX_RIGHTS];
+} runtime_stream_msg_t;
+/* EXPORT: EBX=page-aligned address, ECX=page-aligned byte count,
+ * EDX=0 or RUNTIME_VM_READ_ONLY. Returns a transferable descriptor.
+ * MAP: EBX=descriptor, ECX=0 or RUNTIME_VM_READ_ONLY, EDX=0.
+ * Maps the entire exported range, returning the base of the new view. */
+#define SYS_VM_SHARE_EXPORT 93u
+#define SYS_VM_SHARE_MAP 94u
+#define SYS_VM_SHARE_INFO 95u /* EBX=fd, ECX=writable runtime_vm_share_info_t*, EDX=0 */
+#define RUNTIME_CAP_VM_SHARE_FD 0x40000000u
+typedef struct {
+    unsigned int bytes, flags;
+} runtime_vm_share_info_t;
+/* EBX=pid (0 for self), ECX=writable runtime_process_memory_t*, EDX=0.
+ * Same permission rule as SYS_PROCESS_INFO. Counts resident virtual pages
+ * (including each alias), not unique physical frames. */
+#define SYS_PROCESS_MEMORY 96u
+typedef struct {
+    unsigned int resident_pages, bytes_per_page;
+} runtime_process_memory_t;
+/* Per-process exclusive claim of an existing writable directory. EBX=an
+ * absolute directory path (or 0 to release), ECX=EDX=0. 0 success, -2
+ * already held by another process, -1 invalid/denied/not supported.
+ * Claims are not inherited and expire on normal or abnormal process exit. */
+#define SYS_DIRECTORY_CLAIM 97u
+#define RUNTIME_DIRECTORY_BUSY (-2)
+/* EBX=writable session snapshot, ECX=EDX=0. When the desktop is
+ * locked, idle time is withheld to avoid disclosing authentication activity. */
+#define SYS_SESSION_ACTIVITY 98u
+typedef struct {
+    unsigned long long idle_ms;
+    unsigned int locked, reserved;
+} runtime_session_activity_t;
+/* EBX=writable runtime_cpu_time_t*, ECX=EDX=0.
+ * Single-CPU sampled time in milliseconds. Idle covers observed blocked
+ * waits; other kernel time includes the kernel poll loops. */
+#define SYS_CPU_TIME 99u
+typedef struct {
+    unsigned long long user_ms, kernel_ms, idle_ms;
+} runtime_cpu_time_t;
 #define RUNTIME_VM_BASE 0x40000000u
 #define RUNTIME_VM_END  0x80000000u /* exclusive; successful addresses fit signed EAX */
 

@@ -1,14 +1,14 @@
 diff --git a/base/BUILD.gn b/base/BUILD.gn
-index 79a5e95..95b3064 100644
+index 79a5e95..1c48dea 100644
 --- a/base/BUILD.gn
 +++ b/base/BUILD.gn
 @@ -175,7 +175,7 @@ buildflag_header("ios_cronet_buildflags") {
    flags = [ "CRONET_BUILD=$is_cronet_build" ]
  }
- 
+
 -use_epoll = is_linux || is_chromeos || is_android
 +use_epoll = is_cerulia || is_linux || is_chromeos || is_android
- 
+
  generate_allowlist_from_histograms_file("memory_dump_provider_name_variants") {
    namespace = "trace_event_metrics"
 @@ -1787,6 +1787,11 @@ component("base") {
@@ -23,13 +23,17 @@ index 79a5e95..95b3064 100644
        "profiler/stack_copier_signal.cc",
        "profiler/stack_copier_signal.h",
        "profiler/thread_delegate_posix.cc",
-@@ -2471,6 +2476,11 @@ component("base") {
+@@ -2471,6 +2476,15 @@ component("base") {
      ]
    }
- 
+
 +  if (is_cerulia) {
 +    # Common POSIX stack sizing and thread lifecycle; no Linux system calls.
-+    sources += [ "threading/platform_thread_linux_base.cc" ]
++    sources += [
++      "files/file_path_watcher_stub.cc",
++      "process/memory_stubs.cc",
++      "threading/platform_thread_linux_base.cc",
++    ]
 +  }
 +
    if (use_epoll) {
@@ -201,10 +205,10 @@ index 486f8f9..c46d78a 100644
  
  }  // namespace base
 diff --git a/base/files/file.rs b/base/files/file.rs
-index 9a9c064..29215bf 100644
+index 9a9c064..5f3d034 100644
 --- a/base/files/file.rs
 +++ b/base/files/file.rs
-@@ -8,6 +8,50 @@
+@@ -8,6 +8,53 @@
  //! development and may be replaced with `std::fs::File` in the future.
 
  use std::fmt;
@@ -221,6 +225,9 @@ index 9a9c064..29215bf 100644
 +    pub unsafe fn from_raw_fd(fd: i32) -> Self {
 +        assert!(fd >= 0);
 +        Self(fd)
++    }
++    pub fn as_raw_fd(&self) -> i32 {
++        self.0
 +    }
 +    pub fn into_raw_fd(self) -> i32 {
 +        std::mem::ManuallyDrop::new(self).0
@@ -255,7 +262,7 @@ index 9a9c064..29215bf 100644
  #[cfg(target_family = "unix")]
  use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd as OwnedPlatformFile};
  #[cfg(target_family = "windows")]
-@@ -30,17 +74,17 @@ pub mod ffi {
+@@ -30,17 +77,17 @@ pub mod ffi {
          /// # Safety
          /// `fd` must be an open file descriptor that the caller owns. Ownership
          /// is transferred to the returned `File`.
@@ -277,7 +284,7 @@ index 9a9c064..29215bf 100644
          fn TakeRawHandle(file: Pin<&mut File>) -> usize;
 
          #[rust_name = "is_valid"]
-@@ -100,7 +144,7 @@ impl From<OwnedPlatformFile> for File {
+@@ -100,7 +147,7 @@ impl From<OwnedPlatformFile> for File {
      fn from(handle: OwnedPlatformFile) -> Self {
          // SAFETY: `handle` is an `OwnedPlatformFile`, so the raw handle is
          // open and owned, and `into_raw_*` relinquishes that ownership to C++.
@@ -286,7 +293,7 @@ index 9a9c064..29215bf 100644
          let file = unsafe { ffi::CreateFileFromRawFd(handle.into_raw_fd()) };
          // SAFETY: As above.
          #[cfg(target_family = "windows")]
-@@ -119,7 +163,7 @@ impl TryFrom<File> for OwnedPlatformFile {
+@@ -119,7 +166,7 @@ impl TryFrom<File> for OwnedPlatformFile {
          assert!(!file.inner().is_async(), "Async base::File is not supported in Rust");
          // SAFETY: `file.is_valid()` was true, so `TakePlatformFile()` returned
          // a valid owned OS handle and relinquished C++ ownership.
@@ -631,11 +638,12 @@ diff --git a/base/system/sys_info_posix.cc b/base/system/sys_info_posix.cc
 index 5460a7f..9a63695 100644
 --- a/base/system/sys_info_posix.cc
 +++ b/base/system/sys_info_posix.cc
-@@ -35,6 +35,10 @@
+@@ -35,6 +35,11 @@
  #include "base/threading/scoped_blocking_call.h"
  #include "build/build_config.h"
  
 +#if BUILDFLAG(IS_CERULIA)
++#include "base/cpu.h"
 +#include "base/process/process_metrics.h"
 +#endif
 +
@@ -662,10 +670,23 @@ index 5460a7f..9a63695 100644
  // static
  int SysInfo::NumberOfProcessors() {
 diff --git a/base/threading/platform_thread_posix.cc b/base/threading/platform_thread_posix.cc
-index 65a0c97..e20cfc8 100644
+index 65a0c97..c67909b 100644
 --- a/base/threading/platform_thread_posix.cc
 +++ b/base/threading/platform_thread_posix.cc
-@@ -279,6 +279,9 @@ PlatformThreadId PlatformThreadBase::CurrentId() {
+@@ -55,6 +55,12 @@
+
+ namespace base {
+
++#if BUILDFLAG(IS_CERULIA)
++void PlatformThreadBase::SetName(const std::string& name) {
++  SetNameCommon(name);
++}
++#endif
++
+ void InitThreading();
+ void TerminateOnThread();
+ size_t GetDefaultThreadStackSize(const pthread_attr_t& attributes);
+@@ -279,6 +285,9 @@ PlatformThreadId PlatformThreadBase::CurrentId() {
    thread_local static zx_koid_t id =
        GetKoid(*zx::thread::self()).value_or(ZX_KOID_INVALID);
    return PlatformThreadId(id);
@@ -674,7 +695,7 @@ index 65a0c97..e20cfc8 100644
 +  return PlatformThreadId(static_cast<pid_t>(pthread_self()));
  #elif BUILDFLAG(IS_SOLARIS) || BUILDFLAG(IS_QNX)
    return PlatformThreadId(pthread_self());
- 
+
 diff --git a/base/trace_event/malloc_dump_provider_mallinfo.cc b/base/trace_event/malloc_dump_provider_mallinfo.cc
 index cb5820b..8fa07d6 100644
 --- a/base/trace_event/malloc_dump_provider_mallinfo.cc
@@ -785,7 +806,7 @@ index f81d22c..cfa1340 100644
      #
      # Don't define libname which makes this target do nothing.
 diff --git a/build/config/compiler/BUILD.gn b/build/config/compiler/BUILD.gn
-index 21eeb6f..55950f3 100644
+index 21eeb6f..00e9e97 100644
 --- a/build/config/compiler/BUILD.gn
 +++ b/build/config/compiler/BUILD.gn
 @@ -1004,7 +1004,11 @@ config("compiler") {
@@ -801,6 +822,66 @@ index 21eeb6f..55950f3 100644
    }
    if (!use_thin_lto || !toolchain_supports_rust_thin_lto) {
      # Don't include bitcode if it won't be used.
+@@ -2752,7 +2756,10 @@ config("default_stack_frames") {
+ # [1]: https://pinpoint-dot-chromeperf.appspot.com/job/132bc772be0000
+ # [2]: https://crrev.com/c/5447532
+ config("optimize") {
+-  if (is_win) {
++  if (is_cerulia) {
++    cflags = [ "-O1" ] + common_optimize_on_cflags
++    rustflags = [ "-Copt-level=1" ]
++  } else if (is_win) {
+     # clang-cl's /O2 corresponds to clang's -O3, and really want -O2 for
+     # consistency with the other platforms.
+     cflags = [
+@@ -2837,7 +2844,9 @@ config("no_optimize") {
+ # elsewhere.
+ config("optimize_max") {
+   ldflags = common_optimize_on_ldflags
+-  if (is_win) {
++  if (is_cerulia) {
++    cflags = [ "-O1" ] + common_optimize_on_cflags
++  } else if (is_win) {
+     # Favor speed over size, /O2 must be before the common flags.
+     # /O2 implies /Ot, /Oi, and /GF.
+     cflags = [ "/O2" ] + common_optimize_on_cflags
+@@ -2846,7 +2855,11 @@ config("optimize_max") {
+   } else {
+     cflags = [ "-O2" ] + common_optimize_on_cflags
+   }
+-  rustflags = [ "-Copt-level=3" ]
++  if (is_cerulia) {
++    rustflags = [ "-Copt-level=1" ]
++  } else {
++    rustflags = [ "-Copt-level=3" ]
++  }
+ }
+
+ # This config can be used to override the default settings for per-component
+@@ -2858,7 +2871,9 @@ config("optimize_max") {
+ # so that we don't need this disclaimer.
+ config("optimize_speed") {
+   ldflags = common_optimize_on_ldflags
+-  if (is_win) {
++  if (is_cerulia) {
++    cflags = [ "-O1" ] + common_optimize_on_cflags
++  } else if (is_win) {
+     # Favor speed over size, /O2 must be before the common flags.
+     # /O2 implies /Ot, /Oi, and /GF.
+     cflags = [ "/O2" ] + common_optimize_on_cflags
+@@ -2870,7 +2885,11 @@ config("optimize_speed") {
+   } else {
+     cflags = [ "-O3" ] + common_optimize_on_cflags
+   }
+-  rustflags = [ "-Copt-level=3" ]
++  if (is_cerulia) {
++    rustflags = [ "-Copt-level=1" ]
++  } else {
++    rustflags = [ "-Copt-level=3" ]
++  }
+ }
+
+ config("optimize_fuzzing") {
 diff --git a/build/config/compiler_cpu_abi.gn b/build/config/compiler_cpu_abi.gn
 index ae62bab..034eaad 100644
 --- a/build/config/compiler_cpu_abi.gn
@@ -1173,7 +1254,7 @@ index 6ec1ff1..58a8d11 100644
      "//buildtools/third_party/libc++:config",
    ]
 diff --git a/chrome/BUILD.gn b/chrome/BUILD.gn
-index 6149578..629ed62 100644
+index 6149578..1fbcea7 100644
 --- a/chrome/BUILD.gn
 +++ b/chrome/BUILD.gn
 @@ -298,6 +298,31 @@ if (!is_android && !is_mac) {
@@ -1183,7 +1264,7 @@ index 6149578..629ed62 100644
 +    if (is_cerulia) {
 +      # Keep symbols in the individual objects for diagnostics, not in
 +      # the final static ELF copied onto the guest volume.
-+      ldflags = [ "-Wl,--strip-all" ]
++      ldflags = [ "-Wl,--strip-all", "-Wl,--error-limit=0" ]
 +      sources += [
 +        "app/chrome_main.cc",
 +        "app/chrome_main_delegate.cc",
@@ -1208,6 +1289,19 @@ index 6149578..629ed62 100644
      if (is_linux || is_chromeos) {
        sources += [
          "app/chrome_dll_resource.h",
+diff --git a/chrome/app/chrome_crash_reporter_client.cc b/chrome/app/chrome_crash_reporter_client.cc
+index bbf25ee..e2a5157 100644
+--- a/chrome/app/chrome_crash_reporter_client.cc
++++ b/chrome/app/chrome_crash_reporter_client.cc
+@@ -165,6 +165,8 @@ void ChromeCrashReporterClient::GetProductInfo(ProductInfo* product_info) {
+   product_name = "Chrome_Mac";
+ #elif BUILDFLAG(IS_WIN)
+   product_name = "Chrome";
++#elif BUILDFLAG(IS_CERULIA)
++  product_name = "Chromium_Cerulia";
+ #else
+   NOTREACHED();
+ #endif
 diff --git a/chrome/app/chrome_exe_main_aura.cc b/chrome/app/chrome_exe_main_aura.cc
 index 16f1d1f..3955306 100644
 --- a/chrome/app/chrome_exe_main_aura.cc
@@ -1249,8 +1343,65 @@ index ac59e8b..67aaa4c 100644
  #endif
      GetInitialCommandLineStorage() = *command_line;
    }
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index ca52815..d223c0b 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -516,7 +516,7 @@ void SIGTERMProfilingShutdown(int signal) {
+   raise(signal);
+ }
+
+-void SetUpProfilingShutdownHandler() {
++[[maybe_unused]] void SetUpProfilingShutdownHandler() {
+   struct sigaction sigact;
+   sigact.sa_handler = SIGTERMProfilingShutdown;
+   sigact.sa_flags = SA_RESETHAND;
+@@ -1769,7 +1769,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
+     CHECK(!loaded_locale.empty()) << "Locale could not be found for " << locale;
+   }
+
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_CERULIA)
+   // Zygote needs to call InitCrashReporter() in RunZygote().
+   if (process_type != switches::kZygoteProcess &&
+       !command_line.HasSwitch(switches::kDisableCrashpadForTesting)) {
+diff --git a/chrome/app/generated_resources.grd b/chrome/app/generated_resources.grd
+index 811d895..e5fb2ec 100644
+--- a/chrome/app/generated_resources.grd
++++ b/chrome/app/generated_resources.grd
+@@ -13554,7 +13554,7 @@ Check your passwords anytime in <ph name="GOOGLE_PASSWORD_MANAGER">$1<ex>Google
+       </message>
+
+       <!-- Device Trust Consent dialog -->
+-      <if expr="is_win or is_macosx or is_linux or is_chromeos">
++      <if expr="is_win or is_macosx or is_linux or is_chromeos or os == 'cerulia'">
+         <message name="IDS_DEVICE_SIGNALS_CONSENT_DIALOG_TITLE" desc="Title of the dialog shown when user consent is required to share device signals.">
+           Share information about your device?
+         </message>
+diff --git a/chrome/app/glic_strings.grdp b/chrome/app/glic_strings.grdp
+index 58b20a3..8d3732d 100644
+--- a/chrome/app/glic_strings.grdp
++++ b/chrome/app/glic_strings.grdp
+@@ -32,7 +32,7 @@
+   <message name="IDS_GEIC_PROMO_BODY" desc="Text for a promo pointing to the Gemini Enterprise icon in Chrome.">
+     Ask about anything as you browse and get answers grounded in the info you need for work
+   </message>
+-  <if expr="is_win or is_linux or is_chromeos or is_android">
++  <if expr="is_win or is_linux or is_chromeos or is_android or os == 'cerulia'">
+     <message name="IDS_GLIC_STATUS_ICON_MENU_CUSTOMIZE_KEYBOARD_SHORTCUT" desc="Menu text for the Gemini icon on the system try to open Chrome settings and change the keyboard shortcut for opening Gemini in Chrome.">
+       Customize keyboard shortcut
+     </message>
+@@ -47,7 +47,7 @@
+       Exit
+     </message>
+   </if>
+-  <if expr="is_win or is_linux or is_chromeos or is_android">
++  <if expr="is_win or is_linux or is_chromeos or is_android or os == 'cerulia'">
+     <message name="IDS_GLIC_STATUS_ICON_MENU_SETTINGS" desc="This is the menu item for opening the Gemini status icon settings.">
+       Settings
+     </message>
 diff --git a/chrome/browser/BUILD.gn b/chrome/browser/BUILD.gn
-index 5528a3f..b9badcf 100644
+index 5528a3f..900cc91 100644
 --- a/chrome/browser/BUILD.gn
 +++ b/chrome/browser/BUILD.gn
 @@ -632,9 +632,11 @@ if (!is_android) {
@@ -1266,6 +1417,206 @@ index 5528a3f..b9badcf 100644
      if (is_win || is_mac || is_linux) {
        deps += [
          "//chrome/browser/ui/webui/app_home",
+@@ -1915,6 +1917,10 @@ source_set("core") {
+     }
+   }
+
++  if (is_cerulia) {
++    sources += [ "shell_integration_cerulia.cc" ]
++  }
++
+   if (is_linux) {
+     sources += [
+       "chrome_browser_main_extra_parts_linux.cc",
+@@ -3052,7 +3058,6 @@ source_set("browser") {
+       "//chrome/browser/profile_resetter:impl",
+       "//chrome/browser/record_replay",
+       "//chrome/browser/record_replay:impl",
+-      "//chrome/browser/screen_ai:screen_ai_service_router_factory",
+       "//chrome/browser/sharing_hub",
+       "//chrome/browser/sharing_hub:impl",
+       "//chrome/browser/smart_card",
+diff --git a/chrome/browser/about_flags.cc b/chrome/browser/about_flags.cc
+index 43eb4c5..b3d0c5e 100644
+--- a/chrome/browser/about_flags.cc
++++ b/chrome/browser/about_flags.cc
+@@ -7321,19 +7321,25 @@ const FeatureEntry kFeatureEntries[] = {
+      flag_descriptions::kTabFaviconChipsToCoinsDescription, kOsDesktop,
+      FEATURE_VALUE_TYPE(omnibox::kTabFaviconChipsToCoins)},
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"ntp-composebox", flag_descriptions::kNtpComposeboxName,
+      flag_descriptions::kNtpComposeboxDescription, kOsDesktop | kOsAndroid,
+      FEATURE_VALUE_TYPE(ntp_composebox::kNtpComposebox)},
++#endif
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"ntp-realbox-next", flag_descriptions::kNtpRealboxNextName,
+      flag_descriptions::kNtpRealboxNextDescription, kOsDesktop | kOsAndroid,
+      FEATURE_VALUE_TYPE(ntp_realbox::kNtpRealboxNext)},
++#endif
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"ntp-realbox-cycling-placeholders",
+      flag_descriptions::kNtpRealboxCyclingPlaceholdersName,
+      flag_descriptions::kNtpRealboxCyclingPlaceholdersDescription,
+      kOsDesktop | kOsAndroid,
+      FEATURE_VALUE_TYPE(ntp_realbox::kNtpRealboxCyclingPlaceholders)},
++#endif
+
+     {"enable-realbox-virtual-focus",
+      flag_descriptions::kRealboxVirtualFocusNavigationName,
+@@ -7358,22 +7364,26 @@ const FeatureEntry kFeatureEntries[] = {
+      kOsDesktop,
+      FEATURE_VALUE_TYPE(features::kWebuiBrowserVirtualFocusNavigation)},
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"ntp-next-features", flag_descriptions::kNtpNextFeaturesName,
+      flag_descriptions::kNtpNextFeaturesDescription, kOsDesktop | kOsAndroid,
+      FEATURE_WITH_PARAMS_VALUE_TYPE(ntp_features::kNtpNextFeatures,
+                                     kNtpNextVariations,
+                                     "NtpNextFeatures")},
++#endif
+
+     {"ntp-enable-instant-api-android",
+      flag_descriptions::kNtpEnableInstantApiAndroidName,
+      flag_descriptions::kNtpEnableInstantApiAndroidDescription, kOsAndroid,
+      FEATURE_VALUE_TYPE(ntp_features::kNtpEnableInstantApiAndroid)},
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"ntp-threads-rail", flag_descriptions::kNtpThreadsRailName,
+      flag_descriptions::kNtpThreadsRailDescription, kOsDesktop,
+      FEATURE_WITH_PARAMS_VALUE_TYPE(ntp_features::kNtpThreadsRail,
+                                     kNtpThreadsRailVariations,
+                                     "NtpThreadsRail")},
++#endif
+
+     {"ntp-component-extension", flag_descriptions::kNtpComponentExtensionName,
+      flag_descriptions::kNtpComponentExtensionDescription, kOsAll,
+@@ -7456,6 +7466,7 @@ const FeatureEntry kFeatureEntries[] = {
+      FEATURE_VALUE_TYPE(ntp_features::kNtpDummyModules)},
+ #endif
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"ntp-feature-optimization-module-removal",
+      flag_descriptions::kNtpFeatureOptimizationModuleRemovalName,
+      flag_descriptions::kNtpFeatureOptimizationModuleRemovalDescription,
+@@ -7464,7 +7475,9 @@ const FeatureEntry kFeatureEntries[] = {
+          ntp_features::kNtpFeatureOptimizationModuleRemoval,
+          kNtpFeatureOptimizationModuleRemovalVariations,
+          "NtpFeatureOptimizationModuleRemoval")},
++#endif
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"ntp-feature-optimization-shortcuts-removal",
+      flag_descriptions::kNtpFeatureOptimizationShortcutsRemovalName,
+      flag_descriptions::kNtpFeatureOptimizationShortcutsRemovalDescription,
+@@ -7473,6 +7486,7 @@ const FeatureEntry kFeatureEntries[] = {
+          ntp_features::kNtpFeatureOptimizationShortcutsRemoval,
+          kNtpFeatureOptimizationShortcutsRemovalVariations,
+          "NtpFeatureOptimizationShortcutsRemoval")},
++#endif
+
+     {"ntp-simplification-bookmark-bar",
+      flag_descriptions::kNtpSimplificationBookmarkBarName,
+@@ -8359,10 +8373,12 @@ const FeatureEntry kFeatureEntries[] = {
+ #endif
+
+ #if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_CERULIA)
+     {"element-capture-cross-tab",
+      flag_descriptions::kCrossTabElementCaptureName,
+      flag_descriptions::kCrossTabElementCaptureDescription, kOsDesktop,
+      FEATURE_VALUE_TYPE(features::kElementCaptureOfOtherTabs)},
++#endif
+ #endif
+
+     {"declarative-performance-observer",
+@@ -9051,9 +9067,11 @@ const FeatureEntry kFeatureEntries[] = {
+ #endif  // ENABLE_EXTENSIONS
+
+ #if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_CERULIA)
+     {"region-capture-cross-tab", flag_descriptions::kCrossTabRegionCaptureName,
+      flag_descriptions::kCrossTabRegionCaptureDescription, kOsDesktop,
+      FEATURE_VALUE_TYPE(features::kRegionCaptureOfOtherTabs)},
++#endif
+ #endif  // !BUILDFLAG(IS_ANDROID)
+
+     {"skia-graphite", flag_descriptions::kSkiaGraphiteName,
+@@ -10438,21 +10456,27 @@ const FeatureEntry kFeatureEntries[] = {
+          autofill::features::
+              kAutofillEnableCvcStorageAndFillingStandaloneFormEnhancement)},
+
++#if !BUILDFLAG(IS_CERULIA)
+     {"contextual-cueing", flag_descriptions::kContextualCueingName,
+      flag_descriptions::kContextualCueingDescription, kOsDesktop | kOsAndroid,
+      FEATURE_WITH_PARAMS_VALUE_TYPE(glic::kContextualCueing,
+                                     kContextualCueingEnabledOptions,
+                                     "ContextualCueingEnabledOptions")},
++#endif
++#if !BUILDFLAG(IS_CERULIA)
+     {"glic-zero-state-suggestions",
+      flag_descriptions::kGlicZeroStateSuggestionsName,
+      flag_descriptions::kGlicZeroStateSuggestionsDescription,
+      kOsDesktop | kOsAndroid,
+      FEATURE_VALUE_TYPE(glic::kGlicZeroStateSuggestions)},
++#endif
++#if !BUILDFLAG(IS_CERULIA)
+     {"contextual-cueing-v2", flag_descriptions::kContextualCueingV2Name,
+      flag_descriptions::kContextualCueingV2Description, kOsDesktop | kOsAndroid,
+      FEATURE_WITH_PARAMS_VALUE_TYPE(contextual_cueing::kContextualCueingV2,
+                                     kContextualCueingV2Options,
+                                     "ContextualCueingV2Options")},
++#endif
+     {"contextual-cueing-v2-multi-source",
+      flag_descriptions::kContextualCueingV2MultiSourceName,
+      flag_descriptions::kContextualCueingV2MultiSourceDescription,
+diff --git a/chrome/browser/accessibility/BUILD.gn b/chrome/browser/accessibility/BUILD.gn
+index fc3fb4d..16637c6 100644
+--- a/chrome/browser/accessibility/BUILD.gn
++++ b/chrome/browser/accessibility/BUILD.gn
+@@ -250,11 +250,13 @@ if (!is_android) {
+       deps += [ "//chrome/browser/accessibility/live_caption:test_support" ]
+     }
+
+-    deps += [
+-      "//chrome/browser/screen_ai:screen_ai_install_state",
+-      "//chrome/browser/ui/views/frame:browser_view_header",
+-      "//services/screen_ai/public/cpp:utilities",
+-    ]
++    deps += [ "//chrome/browser/ui/views/frame:browser_view_header" ]
++    if (enable_screen_ai_service) {
++      deps += [
++        "//chrome/browser/screen_ai:screen_ai_install_state",
++        "//services/screen_ai/public/cpp:utilities",
++      ]
++    }
+
+     if (enable_screen_ai_browsertests) {
+       data_deps += [ "//third_party/screen-ai:screen_ai" ]
+diff --git a/chrome/browser/accessibility/live_caption/BUILD.gn b/chrome/browser/accessibility/live_caption/BUILD.gn
+index 4c95a73..55c0570 100644
+--- a/chrome/browser/accessibility/live_caption/BUILD.gn
++++ b/chrome/browser/accessibility/live_caption/BUILD.gn
+@@ -44,7 +44,6 @@ source_set("impl") {
+     "//chrome/browser/accessibility",
+     "//chrome/browser/extensions",
+     "//chrome/browser/on_device_translation",
+-    "//chrome/browser/screen_ai:screen_ai_service_router_factory",
+     "//chrome/browser/ui/browser_window",
+     "//components/live_caption",
+     "//components/live_caption:constants",
+@@ -56,6 +55,9 @@ source_set("impl") {
+     "//components/sync_preferences",
+     "//ui/accessibility",
+   ]
++  if (!is_cerulia) {
++    deps += [ "//chrome/browser/screen_ai:screen_ai_service_router_factory" ]
++  }
+
+   if (is_chromeos) {
+     deps += [
 diff --git a/chrome/browser/ai/BUILD.gn b/chrome/browser/ai/BUILD.gn
 index a25393c..4819673 100644
 --- a/chrome/browser/ai/BUILD.gn
@@ -1279,6 +1630,19 @@ index a25393c..4819673 100644
  
  source_set("features") {
    sources = [
+diff --git a/chrome/browser/browser_resources.grd b/chrome/browser/browser_resources.grd
+index c1b55f0..b83dd28 100644
+--- a/chrome/browser/browser_resources.grd
++++ b/chrome/browser/browser_resources.grd
+@@ -95,7 +95,7 @@
+       </if>
+     </structures>
+     <includes>
+-      <if expr="is_win or is_macosx or is_linux">
++      <if expr="is_win or is_macosx or is_linux or os == 'cerulia'">
+         <!-- First Run audio resources -->
+         <include name="IDR_INTRO_SOUND_ALL_SET_FLAC" file="resources\intro\sounds\all_set.flac" type="BINDATA" />
+         <include name="IDR_INTRO_SOUND_AMBIENT_FLAC" file="resources\intro\sounds\ambient.flac" type="BINDATA" />
 diff --git a/chrome/browser/chooser_controller/BUILD.gn b/chrome/browser/chooser_controller/BUILD.gn
 index 20bb20f..6ec3729 100644
 --- a/chrome/browser/chooser_controller/BUILD.gn
@@ -1292,8 +1656,30 @@ index 20bb20f..6ec3729 100644
  
  source_set("chooser_controller") {
    sources = [
+diff --git a/chrome/browser/chrome_browser_interface_binders_webui.cc b/chrome/browser/chrome_browser_interface_binders_webui.cc
+index 81e0eb3..a562b1c 100644
+--- a/chrome/browser/chrome_browser_interface_binders_webui.cc
++++ b/chrome/browser/chrome_browser_interface_binders_webui.cc
+@@ -74,7 +74,7 @@
+ #include "chrome/browser/ui/webui/user_education_internals/user_education_internals_ui.h"
+ #include "chrome/browser/ui/webui/webnn_internals/webnn_internals.mojom.h"
+ #include "chrome/browser/ui/webui/webnn_internals/webnn_internals_ui.h"
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/ui/webui/signin/profile_picker_ui.h"
+ #endif
+ #endif
+@@ -184,7 +184,7 @@ void BindTrackedElementHandlerRestricted(
+       controller->GetAs<PasswordManagerUI>() ||
+       controller->GetAs<OmniboxEverywhereUI>() ||
+       controller->GetAs<OmniboxPopupUI>() ||
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_CERULIA)
+       controller->GetAs<ProfilePickerUI>() ||
+ #endif  // !BUILDFLAG(IS_CHROMEOS)
+ #endif  // !BUILDFLAG(IS_ANDROID)
 diff --git a/chrome/browser/chrome_browser_interface_binders_webui_parts_desktop.cc b/chrome/browser/chrome_browser_interface_binders_webui_parts_desktop.cc
-index 5c46894..3c09b0d 100644
+index 5c46894..90c1f6d 100644
 --- a/chrome/browser/chrome_browser_interface_binders_webui_parts_desktop.cc
 +++ b/chrome/browser/chrome_browser_interface_binders_webui_parts_desktop.cc
 @@ -138,7 +138,10 @@
@@ -1305,19 +1691,37 @@ index 5c46894..3c09b0d 100644
  #include "ui/webui/resources/js/batch_upload_promo/batch_upload_promo.mojom.h"
 +#endif
  #include "ui/webui/resources/js/browser_command/browser_command.mojom.h"
- 
+
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
 @@ -298,8 +301,10 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
                                           WhatsNewUI>(map);
  #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
- 
+
 +#if BUILDFLAG(ENABLE_DICE_SUPPORT) || BUILDFLAG(IS_CHROMEOS)
    RegisterWebUIControllerInterfaceBinder<
        batch_upload_promo::mojom::PageHandlerFactory, settings::SettingsUI>(map);
 +#endif
- 
+
    RegisterWebUIControllerInterfaceBinder<
        browser_command::mojom::CommandHandlerFactory,
+@@ -335,7 +340,7 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
+   RegisterWebUIControllerInterfaceBinder<
+       theme_color_picker::mojom::ThemeColorPickerHandlerFactory,
+       CustomizeChromeUI
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_CERULIA)
+       ,
+       ProfileCustomizationUI
+ #endif  // !BUILDFLAG(IS_CHROMEOS)
+@@ -351,7 +356,7 @@ void PopulateChromeWebUIFrameBindersPartsDesktop(
+       HistoryUI, lens::LensOverlayUntrustedUI, lens::LensSidePanelUntrustedUI,
+       ContextualTasksUI, contextual_tasks::ContextualTasksUIPostRearchitecture,
+       OmniboxEverywhereUI, OmniboxPopupUI
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_CERULIA)
+       ,
+       ProfilePickerUI
+ #endif  //! BUILDFLAG(IS_CHROMEOS)
 @@ -584,7 +589,9 @@ void PopulateChromeWebUIFrameInterfaceBrokersTrustedPartsDesktop(
        .Add<theme_color_picker::mojom::ThemeColorPickerHandlerFactory>()
        .Add<signin::mojom::SigninPageHandlerFactory>()
@@ -1328,6 +1732,77 @@ index 5c46894..3c09b0d 100644
        .Add<customize_color_scheme_mode::mojom::
                 CustomizeColorSchemeModeHandlerFactory>()
        .Add<help_bubble::mojom::HelpBubbleHandlerFactory>()
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 171bce3..1cd3b24 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -1556,7 +1556,8 @@ bool IsActorActingOnWebContents(WebContents* web_contents) {
+ }
+ #endif
+
+-#if BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID) && \
++    !BUILDFLAG(IS_CERULIA)
+ bool ShouldGrantWindowManagementPrivilegesToIwaChildWindow(
+     WebContents* web_contents,
+     const content::SiteInstance& main_frame_site) {
+@@ -1903,7 +1904,8 @@ ChromeContentBrowserClient::GetStoragePartitionConfigForSite(
+   }
+ #endif
+
+-#if BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID) && \
++    !BUILDFLAG(IS_CERULIA)
+   if (content::SiteIsolationPolicy::ShouldUrlUseApplicationIsolationLevel(
+           browser_context, site)) {
+     CHECK(IsIsolatedWebAppUrl(site));
+@@ -3151,7 +3153,7 @@ void ChromeContentBrowserClient::AppendExtraCommandLineSwitches(
+                                     client_info->client_id);
+   }
+ #elif BUILDFLAG(IS_POSIX)
+-#if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CERULIA)
+   pid_t pid;
+   if (crash_reporter::GetHandlerSocket(nullptr, &pid)) {
+     command_line->AppendSwitchASCII(
+@@ -5061,9 +5063,11 @@ void ChromeContentBrowserClient::OverrideWebPreferences(
+
+   web_prefs->autoplay_policy = GetAutoplayPolicyForWebContents(web_contents);
+ #if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_CERULIA)
+   web_prefs->require_transient_activation_for_get_display_media =
+       capture_policy::IsTransientActivationRequiredForGetDisplayMedia(
+           web_contents);
++#endif
+   web_prefs->require_transient_activation_for_show_file_or_directory_picker =
+       IsFileOrDirectoryPickerWithoutGestureAllowed(web_contents);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+@@ -5160,6 +5164,7 @@ bool ChromeContentBrowserClient::OverrideWebPreferencesAfterNavigation(
+   web_prefs->clipboard_focus_exempt = clipboard_focus_exempt;
+
+ #if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_CERULIA)
+   const bool require_transient_activation_for_get_display_media =
+       capture_policy::IsTransientActivationRequiredForGetDisplayMedia(
+           web_contents);
+@@ -5169,6 +5174,7 @@ bool ChromeContentBrowserClient::OverrideWebPreferencesAfterNavigation(
+   web_prefs->require_transient_activation_for_get_display_media =
+       require_transient_activation_for_get_display_media;
+
++#endif
+   const bool require_transient_activation_for_show_file_or_directory_picker =
+       IsFileOrDirectoryPickerWithoutGestureAllowed(web_contents);
+   prefs_changed |=
+@@ -5179,7 +5185,8 @@ bool ChromeContentBrowserClient::OverrideWebPreferencesAfterNavigation(
+       require_transient_activation_for_show_file_or_directory_picker;
+ #endif  // !BUILDFLAG(IS_ANDROID)
+
+-#if BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE) && !BUILDFLAG(IS_ANDROID) && \
++    !BUILDFLAG(IS_CERULIA)
+   if (!web_prefs->allow_unrestricted_window_focus &&
+       ShouldGrantWindowManagementPrivilegesToIwaChildWindow(web_contents,
+                                                             main_frame_site)) {
 diff --git a/chrome/browser/commerce/BUILD.gn b/chrome/browser/commerce/BUILD.gn
 index a799361..c8279f9 100644
 --- a/chrome/browser/commerce/BUILD.gn
@@ -1354,6 +1829,41 @@ index 9b87708..7278f46 100644
  
  source_set("text_finder") {
    sources = [
+diff --git a/chrome/browser/component_updater/BUILD.gn b/chrome/browser/component_updater/BUILD.gn
+index 72fd907..bb575ec 100644
+--- a/chrome/browser/component_updater/BUILD.gn
++++ b/chrome/browser/component_updater/BUILD.gn
+@@ -240,7 +240,7 @@ source_set("impl") {
+     ]
+   }
+
+-  if (!is_android && !is_chromeos) {
++  if (!is_android && !is_chromeos && !is_cerulia) {
+     sources += [ "screen_ai_component_installer.cc" ]
+     deps += [
+       "//chrome/browser/screen_ai:screen_ai_install_state",
+diff --git a/chrome/browser/component_updater/registration.cc b/chrome/browser/component_updater/registration.cc
+index 2e1d374..9ce4d2f 100644
+--- a/chrome/browser/component_updater/registration.cc
++++ b/chrome/browser/component_updater/registration.cc
+@@ -62,7 +62,7 @@
+
+ #if BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/component_updater/real_time_url_checks_allowlist_component_installer.h"
+-#else
++#elif !BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/component_updater/screen_ai_component_installer.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
+
+@@ -199,7 +199,7 @@ void RegisterComponentsForUpdate() {
+   RegisterRealTimeUrlChecksAllowlistComponent(cus);
+ #endif  // BUIDLFLAG(IS_ANDROID)
+
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_CERULIA)
+   ManageScreenAIComponentRegistration(cus, g_browser_process->local_state());
+ #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
+
 diff --git a/chrome/browser/component_updater/screen_ai_component_installer.cc b/chrome/browser/component_updater/screen_ai_component_installer.cc
 index 2ccfe54..22feccd 100644
 --- a/chrome/browser/component_updater/screen_ai_component_installer.cc
@@ -1409,6 +1919,141 @@ index 41622ee..84df184 100644
  
  source_set("bubble") {
    public = [
+diff --git a/chrome/browser/download/download_commands.cc b/chrome/browser/download/download_commands.cc
+index 652f91b..0e609d4 100644
+--- a/chrome/browser/download/download_commands.cc
++++ b/chrome/browser/download/download_commands.cc
+@@ -27,7 +27,7 @@
+ #include "ui/base/clipboard/scoped_clipboard_writer.h"
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_MAC)
++    BUILDFLAG(IS_MAC) || BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/ui/scoped_tabbed_browser_displayer.h"
+ #endif
+
+@@ -172,7 +172,7 @@ void DownloadCommands::ExecuteCommand(Command command) {
+ }
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+
+ BrowserWindowInterface* DownloadCommands::GetBrowser() const {
+   if (!model_)
+diff --git a/chrome/browser/download/download_commands.h b/chrome/browser/download/download_commands.h
+index b214fa8..b87c99e 100644
+--- a/chrome/browser/download/download_commands.h
++++ b/chrome/browser/download/download_commands.h
+@@ -69,7 +69,7 @@ class DownloadCommands {
+   void ExecuteCommand(Command command);
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
+-    BUILDFLAG(IS_MAC)
++    BUILDFLAG(IS_MAC) || BUILDFLAG(IS_CERULIA)
+   bool IsDownloadPdf() const;
+   bool CanOpenPdfInSystemViewer() const;
+   BrowserWindowInterface* GetBrowser() const;
+diff --git a/chrome/browser/enterprise/connectors/reporting/BUILD.gn b/chrome/browser/enterprise/connectors/reporting/BUILD.gn
+index 91223b4..555b47b 100644
+--- a/chrome/browser/enterprise/connectors/reporting/BUILD.gn
++++ b/chrome/browser/enterprise/connectors/reporting/BUILD.gn
+@@ -12,8 +12,6 @@ source_set("reporting") {
+   if (enterprise_cloud_content_analysis || is_android ||
+       safe_browsing_mode == 1) {
+     sources += [
+-      "browser_crash_event_router.h",
+-      "crash_reporting_context.h",
+       "event_initiator_utils.h",
+       "extension_actor_attribution_metrics.h",
+       "realtime_reporting_client.h",
+@@ -21,6 +19,13 @@ source_set("reporting") {
+       "reporting_event_router_factory.h",
+     ]
+
++    if (!is_cerulia) {
++      sources += [
++        "browser_crash_event_router.h",
++        "crash_reporting_context.h",
++      ]
++    }
++
+     if (enterprise_cdp_attribution) {
+       sources += [
+         "cdp_actor_session_tracker.h",
+@@ -54,8 +59,10 @@ source_set("reporting") {
+     "//components/device_signals/core/browser",
+     "//components/enterprise",
+     "//components/policy/core/common",
+-    "//third_party/crashpad/crashpad/client",
+   ]
++  if (!is_cerulia) {
++    deps += [ "//third_party/crashpad/crashpad/client" ]
++  }
+
+   if (enterprise_cloud_content_analysis && enable_extensions_core) {
+     public_deps += [
+@@ -71,14 +78,19 @@ source_set("impl") {
+   if (enterprise_cloud_content_analysis || is_android ||
+       safe_browsing_mode == 1) {
+     sources += [
+-      "browser_crash_event_router.cc",
+-      "crash_reporting_context.cc",
+       "event_initiator_utils.cc",
+       "realtime_reporting_client.cc",
+       "realtime_reporting_client_factory.cc",
+       "reporting_event_router_factory.cc",
+     ]
+
++    if (!is_cerulia) {
++      sources += [
++        "browser_crash_event_router.cc",
++        "crash_reporting_context.cc",
++      ]
++    }
++
+     if (enterprise_cdp_attribution) {
+       sources += [
+         "cdp_actor_session_tracker.cc",
+diff --git a/chrome/browser/extensions/api/messaging/launch_context_posix.cc b/chrome/browser/extensions/api/messaging/launch_context_posix.cc
+index 686da41..5fe8ed6 100644
+--- a/chrome/browser/extensions/api/messaging/launch_context_posix.cc
++++ b/chrome/browser/extensions/api/messaging/launch_context_posix.cc
+@@ -24,6 +24,7 @@ namespace extensions {
+
+ namespace {
+
++#if !BUILDFLAG(IS_CERULIA)
+ base::FilePath FindManifestInDir(int dir_key, const std::string& host_name) {
+   base::FilePath base_path;
+   if (base::PathService::Get(dir_key, &base_path)) {
+@@ -34,6 +35,7 @@ base::FilePath FindManifestInDir(int dir_key, const std::string& host_name) {
+   }
+   return base::FilePath();
+ }
++#endif
+
+ }  // namespace
+
+@@ -41,6 +43,10 @@ base::FilePath FindManifestInDir(int dir_key, const std::string& host_name) {
+ base::FilePath LaunchContext::FindManifest(const std::string& host_name,
+                                            bool allow_user_level_hosts,
+                                            std::string& error_message) {
++#if BUILDFLAG(IS_CERULIA)
++  error_message = "Native messaging hosts are not supported on Cerulia";
++  return {};
++#else
+   base::FilePath result;
+   if (allow_user_level_hosts) {
+     result = FindManifestInDir(chrome::DIR_USER_NATIVE_MESSAGING, host_name);
+@@ -54,6 +60,7 @@ base::FilePath LaunchContext::FindManifest(const std::string& host_name,
+   }
+
+   return result;
++#endif
+ }
+
+ // static
 diff --git a/chrome/browser/feedback/BUILD.gn b/chrome/browser/feedback/BUILD.gn
 index 8bdaff9..326083b 100644
 --- a/chrome/browser/feedback/BUILD.gn
@@ -1435,6 +2080,58 @@ index a72d599..071825d 100644
  
  source_set("file_system_access") {
    sources = [
+diff --git a/chrome/browser/first_run/BUILD.gn b/chrome/browser/first_run/BUILD.gn
+index b015489..6780b6b 100644
+--- a/chrome/browser/first_run/BUILD.gn
++++ b/chrome/browser/first_run/BUILD.gn
+@@ -82,9 +82,10 @@ source_set("impl") {
+       "//components/variations",
+     ]
+
+-    if (is_chromeos) {
++    if (is_chromeos || is_cerulia) {
+       sources += [ "first_run_internal_chromeos.cc" ]
+-    } else {
++    }
++    if (!is_chromeos) {
+       sources += [ "upgrade_util.cc" ]
+       deps += [
+         "//chrome/browser:flags",
+diff --git a/chrome/browser/first_run/first_run_internal_chromeos.cc b/chrome/browser/first_run/first_run_internal_chromeos.cc
+index 8f6823e..71142ec 100644
+--- a/chrome/browser/first_run/first_run_internal_chromeos.cc
++++ b/chrome/browser/first_run/first_run_internal_chromeos.cc
+@@ -7,14 +7,17 @@
+ #include "base/base_paths.h"
+ #include "base/files/file_path.h"
+ #include "base/path_service.h"
++#include "build/build_config.h"
+ #include "chrome/installer/util/initial_preferences.h"
+
+ namespace first_run::internal {
+
++#if BUILDFLAG(IS_CHROMEOS)
+ bool IsOrganicFirstRun() {
+   // We treat all installs as organic.
+   return true;
+ }
++#endif
+
+ base::FilePath InitialPrefsPath() {
+   // The standard location of the initial prefs is next to the chrome binary.
+diff --git a/chrome/browser/glic/host/context/glic_sharing_utils.cc b/chrome/browser/glic/host/context/glic_sharing_utils.cc
+index 9e63902..58d9362 100644
+--- a/chrome/browser/glic/host/context/glic_sharing_utils.cc
++++ b/chrome/browser/glic/host/context/glic_sharing_utils.cc
+@@ -72,7 +72,7 @@ const std::vector<GURL>& GetUrlAllowList() {
+ #if BUILDFLAG(IS_ANDROID)
+        GURL(chrome::kChromeUINativeNewTabURL),
+ #endif
+-#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+        // NEEDS_ANDROID_IMPL: what's new page
+        // "What's New" does not exist in the form of a tab on ChromeOS.
+        GURL(chrome::kChromeUIWhatsNewURL)
 diff --git a/chrome/browser/hid/BUILD.gn b/chrome/browser/hid/BUILD.gn
 index f3d3193..d889b9b 100644
 --- a/chrome/browser/hid/BUILD.gn
@@ -1474,6 +2171,19 @@ index 441d4cf..ba7b12e 100644
  
  source_set("importer") {
    sources = [
+diff --git a/chrome/browser/intranet_redirect_detector.h b/chrome/browser/intranet_redirect_detector.h
+index 343a1e8..8d0a8ec 100644
+--- a/chrome/browser/intranet_redirect_detector.h
++++ b/chrome/browser/intranet_redirect_detector.h
+@@ -26,7 +26,7 @@ class SimpleURLLoader;
+ class PrefRegistrySimple;
+
+ #if !(BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || \
+-      BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID))
++      BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CERULIA))
+ #error \
+     "IntranetRedirectDetector should only be built on Desktop platforms " \
+     "and Android."
 diff --git a/chrome/browser/lifetime/BUILD.gn b/chrome/browser/lifetime/BUILD.gn
 index d9c1845..e1506b4 100644
 --- a/chrome/browser/lifetime/BUILD.gn
@@ -1526,6 +2236,32 @@ index d376bde..c698de8 100644
  
  import("//build/config/ozone.gni")
  import("//build/config/ui.gni")
+diff --git a/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc b/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc
+index d8eb6db..a9e708a 100644
+--- a/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc
++++ b/chrome/browser/media/webrtc/media_capture_devices_dispatcher.cc
+@@ -82,7 +82,7 @@ MediaCaptureDevicesDispatcher::MediaCaptureDevicesDispatcher()
+     media_access_handlers_.push_back(
+         std::make_unique<DisplayMediaAccessHandler>());
+   }
+-#elif !BUILDFLAG(IS_ANDROID)
++#elif BUILDFLAG(ENABLE_SCREEN_CAPTURE)
+   media_access_handlers_.push_back(
+       std::make_unique<DisplayMediaAccessHandler>());
+ #endif
+diff --git a/chrome/browser/media/webrtc/webrtc_log_uploader.cc b/chrome/browser/media/webrtc/webrtc_log_uploader.cc
+index 699c7ca..3469523 100644
+--- a/chrome/browser/media/webrtc/webrtc_log_uploader.cc
++++ b/chrome/browser/media/webrtc/webrtc_log_uploader.cc
+@@ -128,6 +128,8 @@ std::string GetLogUploadProduct(WebRtcLogUploadSite site) {
+   const char product[] = "Chrome_Android";
+ #elif BUILDFLAG(IS_CHROMEOS)
+   const char product[] = "Chrome_ChromeOS";
++#elif BUILDFLAG(IS_CERULIA)
++  const char product[] = "Chromium_Cerulia";
+ #else
+ #error Platform not supported.
+ #endif
 diff --git a/chrome/browser/memory/BUILD.gn b/chrome/browser/memory/BUILD.gn
 index 0359789..27604c5 100644
 --- a/chrome/browser/memory/BUILD.gn
@@ -1539,6 +2275,19 @@ index 0359789..27604c5 100644
  
  source_set("memory") {
    public = [
+diff --git a/chrome/browser/memory_details.cc b/chrome/browser/memory_details.cc
+index 804da89..a7c18fe 100644
+--- a/chrome/browser/memory_details.cc
++++ b/chrome/browser/memory_details.cc
+@@ -341,7 +341,7 @@ void MemoryDetails::CollectChildInfoOnUIThread() {
+           });
+     }
+
+-#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(USE_ZYGOTE)
+     if (content::ZygoteHost::GetInstance()->IsZygotePid(process.pid)) {
+       process.process_type = content::PROCESS_TYPE_ZYGOTE;
+     }
 diff --git a/chrome/browser/navigation_predictor/BUILD.gn b/chrome/browser/navigation_predictor/BUILD.gn
 index a21f3dd..f7f8c44 100644
 --- a/chrome/browser/navigation_predictor/BUILD.gn
@@ -1552,6 +2301,70 @@ index a21f3dd..f7f8c44 100644
  
  source_set("navigation_predictor") {
    sources = [
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index 99f0d3b..81239d1 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -132,7 +132,7 @@
+ #include "net/ssl/client_cert_store_mac.h"
+ #endif  // BUILDFLAG(IS_MAC)
+
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CERULIA)
+ #include "net/ssl/client_cert_store_empty.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
+
+@@ -1300,6 +1300,9 @@ ProfileNetworkContextService::CreateClientCertStore() {
+ #elif BUILDFLAG(IS_MAC)
+   return GetWrappedCertStore(profile_,
+                              std::make_unique<net::ClientCertStoreMac>());
++#elif BUILDFLAG(IS_CERULIA)
++  // No guest certificate store yet. Do not offer a client certificate.
++  return std::make_unique<net::ClientCertStoreEmpty>();
+ #elif BUILDFLAG(IS_ANDROID)
+   // On Android client we don't use a platform client cert store, but we still
+   // need to use Chrome profile and browser level stores, so we wrap the empty
+diff --git a/chrome/browser/notifications/notification_display_service_impl.cc b/chrome/browser/notifications/notification_display_service_impl.cc
+index b22f4c1..4057a54 100644
+--- a/chrome/browser/notifications/notification_display_service_impl.cc
++++ b/chrome/browser/notifications/notification_display_service_impl.cc
+@@ -98,8 +98,10 @@ NotificationDisplayServiceImpl::NotificationDisplayServiceImpl(Profile* profile)
+ #endif
+
+ #if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_CERULIA)
+     AddNotificationHandler(NotificationHandler::Type::SHARING,
+                            std::make_unique<SharingNotificationHandler>());
++#endif
+     AddNotificationHandler(NotificationHandler::Type::ANNOUNCEMENT,
+                            std::make_unique<AnnouncementNotificationHandler>());
+     AddNotificationHandler(
+diff --git a/chrome/browser/notifications/notification_platform_bridge.cc b/chrome/browser/notifications/notification_platform_bridge.cc
+index c06017a..11836d1 100644
+--- a/chrome/browser/notifications/notification_platform_bridge.cc
++++ b/chrome/browser/notifications/notification_platform_bridge.cc
+@@ -6,8 +6,21 @@
+
+ #include "base/check.h"
+ #include "base/files/file_path.h"
++#include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
+
++// Cerulia has no system notification bridge. The delegator can use the
++// existing in-browser notification UI where that build enables it.
++#if BUILDFLAG(IS_CERULIA)
++std::unique_ptr<NotificationPlatformBridge> NotificationPlatformBridge::Create() {
++  return nullptr;
++}
++
++bool NotificationPlatformBridge::CanHandleType(NotificationHandler::Type) {
++  return false;
++}
++#endif
++
+ // static
+ std::string NotificationPlatformBridge::GetProfileId(Profile* profile) {
+   if (!profile)
 diff --git a/chrome/browser/optimization_guide/BUILD.gn b/chrome/browser/optimization_guide/BUILD.gn
 index 48024e4..447688f 100644
 --- a/chrome/browser/optimization_guide/BUILD.gn
@@ -1565,6 +2378,20 @@ index 48024e4..447688f 100644
  
  source_set("optimization_guide") {
    sources = [
+diff --git a/chrome/browser/pdf/pdf_extension_util.cc b/chrome/browser/pdf/pdf_extension_util.cc
+index 0d61a6b..24804f9 100644
+--- a/chrome/browser/pdf/pdf_extension_util.cc
++++ b/chrome/browser/pdf/pdf_extension_util.cc
+@@ -129,7 +129,9 @@ base::DictValue GetPdfViewerStrings() {
+       {"rotationStateLabel90", IDS_PDF_ROTATION_STATE_LABEL_90},
+       {"rotationStateLabel180", IDS_PDF_ROTATION_STATE_LABEL_180},
+       {"rotationStateLabel270", IDS_PDF_ROTATION_STATE_LABEL_270},
++#if !BUILDFLAG(IS_CERULIA)
+       {"searchifyInProgress", IDS_PDF_SEARCHIFY_IN_PROGRESS},
++#endif
+       {"sidebarLabel", IDS_PDF_SIDEBAR_LABEL},
+       {"thumbnailPageAriaLabel", IDS_PDF_THUMBNAIL_PAGE_ARIA_LABEL},
+       {"tooltipAttachments", IDS_PDF_TOOLTIP_ATTACHMENTS},
 diff --git a/chrome/browser/picture_in_picture/BUILD.gn b/chrome/browser/picture_in_picture/BUILD.gn
 index ba75271..7d213cd 100644
 --- a/chrome/browser/picture_in_picture/BUILD.gn
@@ -1578,6 +2405,86 @@ index ba75271..7d213cd 100644
  
  # The window occlusion logic is currently for desktop only, and the
  # WebContentsObserver-based implementation does not work on Linux
+diff --git a/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc b/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc
+index 98bacca..9cc9c51 100644
+--- a/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc
++++ b/chrome/browser/policy/chrome_browser_cloud_management_controller_desktop.cc
+@@ -35,6 +35,10 @@
+ #include "chrome/browser/policy/policy_util.h"
+ #include "chrome/common/chrome_features.h"
+ #include "chrome/common/chrome_paths.h"
++#if BUILDFLAG(IS_CERULIA)
++#include "components/enterprise/browser/reporting/browser_launch/browser_launch_event_controller.h"
++#include "components/enterprise/browser/reporting/saas_usage/saas_usage_reporting_delegate_factory.h"
++#endif
+ #include "components/gcm_driver/gcm_driver.h"
+ #include "components/gcm_driver/instance_id/instance_id_driver.h"
+ #include "components/invalidation/invalidation_listener.h"
+@@ -113,6 +117,7 @@ ChromeBrowserCloudManagementControllerDesktop::
+
+ void ChromeBrowserCloudManagementControllerDesktop::
+     SetDMTokenStorageDelegate() {
++#if !BUILDFLAG(IS_CERULIA)
+   std::unique_ptr<BrowserDMTokenStorage::Delegate> storage_delegate;
+
+ #if BUILDFLAG(IS_MAC)
+@@ -126,6 +131,7 @@ void ChromeBrowserCloudManagementControllerDesktop::
+ #endif
+
+   BrowserDMTokenStorage::SetDelegate(std::move(storage_delegate));
++#endif
+ }
+
+ int ChromeBrowserCloudManagementControllerDesktop::GetUserDataDirKey() {
+@@ -265,7 +271,7 @@ ChromeBrowserCloudManagementControllerDesktop::GetReportingDelegateFactory() {
+ std::unique_ptr<enterprise_reporting::SaasUsageReportingDelegateFactory>
+ ChromeBrowserCloudManagementControllerDesktop::
+     GetSaasUsageReportingDelegateFactory() {
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+   return nullptr;
+ #else
+   return enterprise_reporting::SaasUsageReportingDelegateFactoryImpl::
+@@ -276,8 +282,12 @@ ChromeBrowserCloudManagementControllerDesktop::
+ std::unique_ptr<enterprise_reporting::BrowserLaunchEventController>
+ ChromeBrowserCloudManagementControllerDesktop::
+     CreateBrowserLaunchEventController() {
++#if BUILDFLAG(IS_CERULIA)
++  return nullptr;
++#else
+   return enterprise_reporting::BrowserLaunchEventControllerFactoryDesktop::
+       CreateForBrowser();
++#endif
+ }
+
+ void ChromeBrowserCloudManagementControllerDesktop::SetGaiaURLLoaderFactory(
+diff --git a/chrome/browser/policy/configuration_policy_handler_list_factory.cc b/chrome/browser/policy/configuration_policy_handler_list_factory.cc
+index 7c44168..e5eec73 100644
+--- a/chrome/browser/policy/configuration_policy_handler_list_factory.cc
++++ b/chrome/browser/policy/configuration_policy_handler_list_factory.cc
+@@ -665,9 +665,11 @@ const PolicyToPreferenceMapEntry kSimplePolicyMap[] = {
+   { key::kAutoOpenAllowedForURLs,
+     prefs::kDownloadAllowedURLsForOpenByPolicy,
+     base::Value::Type::LIST },
++#if !BUILDFLAG(IS_CERULIA)
+   { key::kScreenCaptureWithoutGestureAllowedForOrigins,
+     prefs::kScreenCaptureWithoutGestureAllowedForOrigins,
+     base::Value::Type::LIST },
++#endif
+   { key::kFileOrDirectoryPickerWithoutGestureAllowedForOrigins,
+     prefs::kFileOrDirectoryPickerWithoutGestureAllowedForOrigins,
+     base::Value::Type::LIST },
+@@ -3514,8 +3516,10 @@ std::unique_ptr<ConfigurationPolicyHandlerList> BuildHandlerList(
+       std::make_unique<extensions::NativeMessagingHostListPolicyHandler>(
+           key::kNativeMessagingBlocklist,
+           extensions::pref_names::kNativeMessagingBlocklist, true));
++#if !BUILDFLAG(IS_CERULIA)
+   handlers->AddHandler(
+       std::make_unique<AutoLaunchProtocolsPolicyHandler>(chrome_schema));
++#endif
+
+   handlers->AddHandler(std::make_unique<SimpleSchemaValidatingPolicyHandler>(
+       key::kProfilePickerOnStartupAvailability,
 diff --git a/chrome/browser/predictors/BUILD.gn b/chrome/browser/predictors/BUILD.gn
 index 3683b62..34883db 100644
 --- a/chrome/browser/predictors/BUILD.gn
@@ -1643,6 +2550,75 @@ index 04b4452..694698b 100644
    import("//components/policy/tools/generate_policy_source.gni")
    import("//third_party/protobuf/proto_library.gni")
  
+diff --git a/chrome/browser/profiles/BUILD.gn b/chrome/browser/profiles/BUILD.gn
+index a347f3f..5856fdd 100644
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -971,7 +971,6 @@ source_set("profiles_extra_parts_impl") {
+       "//chrome/browser/profile_resetter",
+       "//chrome/browser/record_replay",
+       "//chrome/browser/record_replay:impl",
+-      "//chrome/browser/screen_ai:screen_ai_service_router_factory",
+       "//chrome/browser/search",
+       "//chrome/browser/search_engine_choice",
+       "//chrome/browser/sharing_hub",
+@@ -997,6 +996,9 @@ source_set("profiles_extra_parts_impl") {
+       "//chrome/browser/web_applications/isolated_web_apps",
+       "//chrome/browser/web_applications/isolated_web_apps/window_management",
+     ]
++    if (!is_cerulia) {
++      deps += [ "//chrome/browser/screen_ai:screen_ai_service_router_factory" ]
++    }
+   }
+   if (!is_android && !is_chromeos) {
+     deps += [ "//chrome/browser/download/bubble" ]
+diff --git a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+index 34bfc33..76c79a2 100644
+--- a/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
++++ b/chrome/browser/profiles/chrome_browser_main_extra_parts_profiles.cc
+@@ -397,7 +397,9 @@
+ #include "chrome/browser/record_replay/task_parameters_extractor_factory.h"
+ #include "chrome/browser/record_replay/task_service_factory.h"
+ #include "chrome/browser/record_replay/task_store_factory.h"
++#if !BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/screen_ai/screen_ai_service_router_factory.h"
++#endif
+ #include "chrome/browser/search_engine_choice/search_engine_choice_dialog_service_factory.h"
+ #include "chrome/browser/speech/speech_recognition_client_browser_interface_factory.h"
+ #include "chrome/browser/speech/speech_recognition_service_factory.h"
+@@ -621,7 +623,9 @@
+
+ #if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID) || \
+     BUILDFLAG(FULL_SAFE_BROWSING)
++#if !BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/enterprise/connectors/reporting/browser_crash_event_router.h"
++#endif
+ #include "chrome/browser/enterprise/connectors/reporting/reporting_event_router_factory.h"
+ #endif
+
+@@ -978,8 +982,9 @@ void ChromeBrowserMainExtraPartsProfiles::
+ #if !BUILDFLAG(IS_CHROMEOS)
+   enterprise_commands::UserRemoteCommandsServiceFactory::GetInstance();
+ #endif
+-#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(FULL_SAFE_BROWSING)
++#if !BUILDFLAG(IS_CERULIA) && \
++    (BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID) || \
++     BUILDFLAG(FULL_SAFE_BROWSING))
+   enterprise_connectors::BrowserCrashEventRouterFactory::GetInstance();
+ #endif
+   enterprise_connectors::ConnectorsServiceFactory::GetInstance();
+@@ -1426,8 +1431,10 @@ void ChromeBrowserMainExtraPartsProfiles::
+   SafetyHubMenuNotificationServiceFactory::GetInstance();
+ #if !BUILDFLAG(IS_ANDROID)
+   SafetyHubHatsServiceFactory::GetInstance();
++#if !BUILDFLAG(IS_CERULIA)
+   screen_ai::ScreenAIServiceRouterFactory::EnsureFactoryBuilt();
+ #endif
++#endif
+ #if BUILDFLAG(IS_CHROMEOS)
+   if (ash::features::IsScannerEnabled()) {
+     ScannerKeyedServiceFactory::GetInstance();
 diff --git a/chrome/browser/record_replay/BUILD.gn b/chrome/browser/record_replay/BUILD.gn
 index 54adea4..d5425ad 100644
 --- a/chrome/browser/record_replay/BUILD.gn
@@ -1762,6 +2738,20 @@ index 8cb0c4b..dc96b68 100644
    static readonly LOCATION_BAR_PREFERRED_WIDTH = 358;
    // </if>
    // <if expr="is_chromeos">
+diff --git a/chrome/browser/screen_ai/BUILD.gn b/chrome/browser/screen_ai/BUILD.gn
+index ef9ea6c..67ac3e0 100644
+--- a/chrome/browser/screen_ai/BUILD.gn
++++ b/chrome/browser/screen_ai/BUILD.gn
+@@ -5,8 +5,7 @@
+ import("//build/config/ui.gni")
+ import("//services/screen_ai/buildflags/features.gni")
+
+-assert(enable_screen_ai_service)
+-
++# Preference registration is independent of the optional Screen AI service.
+ source_set("screen_ai_downloader") {
+   if (is_chromeos) {
+     sources = [
 diff --git a/chrome/browser/search/BUILD.gn b/chrome/browser/search/BUILD.gn
 index efb634c..6d0221b 100644
 --- a/chrome/browser/search/BUILD.gn
@@ -1827,6 +2817,205 @@ index 6b2d8da..c1cfd5e 100644
  
  source_set("sharing_hub") {
    sources = [
+diff --git a/chrome/browser/shell_integration_cerulia.cc b/chrome/browser/shell_integration_cerulia.cc
+new file mode 100644
+index 0000000..fed43b9
+--- /dev/null
++++ b/chrome/browser/shell_integration_cerulia.cc
+@@ -0,0 +1,28 @@
++// Use the common shell APIs without claiming unsupported system association.
++#include "chrome/browser/shell_integration.h"
++
++namespace shell_integration {
++
++bool SetAsDefaultBrowser() { return false; }
++
++bool SetAsDefaultClientForScheme(const std::string&) { return false; }
++
++std::u16string GetApplicationNameForScheme(const GURL&) { return {}; }
++
++DefaultWebClientState GetDefaultBrowser() { return UNKNOWN_DEFAULT; }
++
++bool IsFirefoxDefaultBrowser() { return false; }
++
++DefaultWebClientState IsDefaultClientForScheme(const std::string&) {
++  return UNKNOWN_DEFAULT;
++}
++
++namespace internal {
++
++DefaultWebClientSetPermission GetPlatformSpecificDefaultWebClientSetPermission(
++    WebClientSetMethod) {
++  return SET_DEFAULT_NOT_ALLOWED;
++}
++
++}  // namespace internal
++}  // namespace shell_integration
+diff --git a/chrome/browser/shortcuts/icon_badging.cc b/chrome/browser/shortcuts/icon_badging.cc
+index 35cd2cb..bf94708 100644
+--- a/chrome/browser/shortcuts/icon_badging.cc
++++ b/chrome/browser/shortcuts/icon_badging.cc
+@@ -58,7 +58,7 @@ enum class BadgeSize {
+ constexpr ShortcutSize kSizesNeededForShortcutCreation[] = {
+     ShortcutSize::k16, ShortcutSize::k32, ShortcutSize::k128,
+     ShortcutSize::k256, ShortcutSize::k512};
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ constexpr ShortcutSize kSizesNeededForShortcutCreation[] = {ShortcutSize::k32,
+                                                             ShortcutSize::k128};
+ #elif BUILDFLAG(IS_WIN)
+diff --git a/chrome/browser/signin/signin_util.cc b/chrome/browser/signin/signin_util.cc
+index c1ee06e..b0a1b02 100644
+--- a/chrome/browser/signin/signin_util.cc
++++ b/chrome/browser/signin/signin_util.cc
+@@ -37,7 +37,8 @@
+ #include "google_apis/gaia/gaia_id.h"
+ #include "ui/base/l10n/l10n_util.h"
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/sync/sync_service_factory.h"
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+ #include "components/strings/grit/components_strings.h"
+@@ -315,7 +316,8 @@ std::string SignedInStateToString(SignedInState state) {
+   }
+ }
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ bool HasExplicitlyDisabledHistorySync(
+     const syncer::SyncService* sync_service,
+     const signin::IdentityManager* identity_manager) {
+diff --git a/chrome/browser/signin/signin_util.h b/chrome/browser/signin/signin_util.h
+index d5f1685..23491fc 100644
+--- a/chrome/browser/signin/signin_util.h
++++ b/chrome/browser/signin/signin_util.h
+@@ -166,7 +166,8 @@ SignedInState GetSignedInState(const signin::IdentityManager* identity_manager);
+ // Returns a string representation of `SignedInState`.
+ std::string SignedInStateToString(SignedInState state);
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ // True if the user has explicitly disabled syncing history, tabs or saved tab
+ // groups through the settings. The primary account must be set (this crashes
+ // otherwise).
+diff --git a/chrome/browser/supervised_user/BUILD.gn b/chrome/browser/supervised_user/BUILD.gn
+index eadc276..81982cd 100644
+--- a/chrome/browser/supervised_user/BUILD.gn
++++ b/chrome/browser/supervised_user/BUILD.gn
+@@ -198,7 +198,7 @@ source_set("impl") {
+     ]
+   }
+
+-  if (is_linux || is_mac || is_win) {
++  if (is_linux || is_mac || is_win || is_cerulia) {
+     sources += [
+       "linux_mac_windows/parent_access_dialog_result_observer.cc",
+       "linux_mac_windows/parent_access_view.cc",
+diff --git a/chrome/browser/supervised_user/supervised_user_browser_utils.cc b/chrome/browser/supervised_user/supervised_user_browser_utils.cc
+index 7137eef..3b5d577 100644
+--- a/chrome/browser/supervised_user/supervised_user_browser_utils.cc
++++ b/chrome/browser/supervised_user/supervised_user_browser_utils.cc
+@@ -35,13 +35,14 @@
+ #include "url/url_constants.h"
+
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
+-    BUILDFLAG(IS_ANDROID)
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/supervised_user/supervised_user_verification_controller_client.h"
+ #include "chrome/browser/supervised_user/supervised_user_verification_page_blocked_sites.h"
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
+         // BUILDFLAG(IS_ANDROID)
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/supervised_user/supervised_user_verification_page_youtube.h"
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+
+@@ -143,7 +144,8 @@ std::string GetAccountGivenName(Profile& profile) {
+   return std::string(account_info.GetGivenName().value_or(""));
+ }
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ std::string CreateReauthenticationInterstitialForYouTube(
+     content::NavigationHandle& navigation_handle) {
+   content::WebContents* web_contents = navigation_handle.GetWebContents();
+diff --git a/chrome/browser/supervised_user/supervised_user_browser_utils.h b/chrome/browser/supervised_user/supervised_user_browser_utils.h
+index e5530f9..9afd106 100644
+--- a/chrome/browser/supervised_user/supervised_user_browser_utils.h
++++ b/chrome/browser/supervised_user/supervised_user_browser_utils.h
+@@ -54,7 +54,8 @@ std::string CreateReauthenticationInterstitialForBlockedSites(
+     content::NavigationHandle& navigation_handle);
+ #endif
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ std::string CreateReauthenticationInterstitialForYouTube(
+     content::NavigationHandle& navigation_handle);
+ #endif
+diff --git a/chrome/browser/supervised_user/supervised_user_google_auth_navigation_throttle.cc b/chrome/browser/supervised_user/supervised_user_google_auth_navigation_throttle.cc
+index 6341616..ba66f34 100644
+--- a/chrome/browser/supervised_user/supervised_user_google_auth_navigation_throttle.cc
++++ b/chrome/browser/supervised_user/supervised_user_google_auth_navigation_throttle.cc
+@@ -33,13 +33,15 @@
+ #include "chrome/browser/supervised_user/child_accounts/child_account_service_android.h"
+ #include "components/signin/public/identity_manager/identity_manager.h"
+ #include "ui/android/view_android.h"
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/supervised_user/supervised_user_verification_controller_client.h"
+ #include "chrome/browser/supervised_user/supervised_user_verification_page.h"
+ #endif
+
+ namespace {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+
+ bool IsYouTubeInfrastructureSubframe(content::NavigationHandle* handle) {
+   if (handle->GetNavigatingFrameType() != content::FrameType::kSubframe) {
+@@ -173,7 +175,8 @@ SupervisedUserGoogleAuthNavigationThrottle::ShouldProceed() {
+     return content::NavigationThrottle::DEFER;
+   }
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+   // When an unauthenticated supervised user tries to access YouTube, we force
+   // re-authentication with an interstitial so that YouTube can be subject to
+   // content restrictions. This interstitial is only available on Desktop
+diff --git a/chrome/browser/supervised_user/supervised_user_navigation_observer.cc b/chrome/browser/supervised_user/supervised_user_navigation_observer.cc
+index fb6418a..a6facef 100644
+--- a/chrome/browser/supervised_user/supervised_user_navigation_observer.cc
++++ b/chrome/browser/supervised_user/supervised_user_navigation_observer.cc
+@@ -59,7 +59,8 @@
+ #include "components/supervised_user/core/browser/android/android_parental_controls.h"
+ #elif BUILDFLAG(IS_CHROMEOS)
+ #include "chrome/browser/supervised_user/chromeos/supervised_user_web_content_handler_impl.h"
+-#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/supervised_user/linux_mac_windows/supervised_user_web_content_handler_impl.h"
+ #endif
+
+@@ -79,7 +80,8 @@ std::unique_ptr<supervised_user::WebContentHandler> CreateWebContentHandler(
+ #elif BUILDFLAG(IS_ANDROID)
+   return std::make_unique<SupervisedUserWebContentHandlerImpl>(
+       web_contents, frame_id, navigation_id);
+-#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
++#elif BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+   return std::make_unique<SupervisedUserWebContentHandlerImpl>(
+       web_contents, frame_id, navigation_id);
+ #endif
 diff --git a/chrome/browser/sync/BUILD.gn b/chrome/browser/sync/BUILD.gn
 index 3198567..81fee25 100644
 --- a/chrome/browser/sync/BUILD.gn
@@ -1970,6 +3159,26 @@ index b830ac5..3e61672 100644
  
  source_set("bookmarks") {
    sources = [
+diff --git a/chrome/browser/ui/browser_actions.cc b/chrome/browser/ui/browser_actions.cc
+index 804e522..459496f 100644
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -4048,6 +4048,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+           .SetActionId(kActionCloseFindOrStop)
+           .Build());
+
++#if !BUILDFLAG(IS_CERULIA)
+   root_action_item_->AddChild(
+       actions::ActionItem::Builder(
+           base::BindRepeating(
+@@ -4074,6 +4075,7 @@ void BrowserActions::InitializeToolbarAndMiscActions() {
+           .AddSynonyms(
+               GetSynonymsForAction(IDS_ACTION_SYNONYMS_CREATE_SHORTCUT))
+           .Build());
++#endif
+
+   root_action_item_->AddChild(
+       actions::ActionItem::Builder(
 diff --git a/chrome/browser/ui/commerce/BUILD.gn b/chrome/browser/ui/commerce/BUILD.gn
 index 0b8c650..0e575f8 100644
 --- a/chrome/browser/ui/commerce/BUILD.gn
@@ -2217,6 +3426,103 @@ index 2dc75f5..e1cbfbf 100644
  
  source_set("page_info") {
    sources = [
+diff --git a/chrome/browser/ui/pdf/BUILD.gn b/chrome/browser/ui/pdf/BUILD.gn
+index 6543e88..fa25900 100644
+--- a/chrome/browser/ui/pdf/BUILD.gn
++++ b/chrome/browser/ui/pdf/BUILD.gn
+@@ -6,7 +6,6 @@ import("//pdf/features.gni")
+ import("//services/screen_ai/buildflags/features.gni")
+
+ assert(enable_pdf)
+-assert(enable_screen_ai_service)
+
+ source_set("pdf") {
+   sources = [
+@@ -17,7 +16,6 @@ source_set("pdf") {
+     "//chrome/browser/download",
+     "//chrome/browser/glic",
+     "//chrome/browser/pdf",
+-    "//chrome/browser/screen_ai:screen_ai_install_state",
+     "//chrome/browser/ui/tab_contents",
+     "//chrome/browser/ui/user_education",
+     "//chrome/common",
+@@ -27,5 +25,9 @@ source_set("pdf") {
+     "//extensions/browser",
+     "//extensions/browser/mime_handler",
+     "//pdf:features",
++    "//services/screen_ai/buildflags",
+   ]
++  if (enable_screen_ai_service) {
++    deps += [ "//chrome/browser/screen_ai:screen_ai_install_state" ]
++  }
+ }
+diff --git a/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.cc b/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.cc
+index 7f05e17..929049b 100644
+--- a/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.cc
++++ b/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.cc
+@@ -11,7 +11,6 @@
+ #include "chrome/browser/glic/public/glic_enabling.h"
+ #include "chrome/browser/pdf/pdf_extension_util.h"
+ #include "chrome/browser/profiles/profile.h"
+-#include "chrome/browser/screen_ai/screen_ai_install_state.h"
+ #include "chrome/browser/ui/tab_contents/core_tab_helper.h"
+ #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
+ #include "chrome/common/chrome_content_client.h"
+@@ -29,6 +28,10 @@
+ #include "extensions/browser/guest_view/mime_handler_view/mime_handler_view_guest.h"
+ #include "extensions/browser/mime_handler/mime_handler_stream_manager.h"
+ #include "pdf/pdf_features.h"
++#include "services/screen_ai/buildflags/buildflags.h"
++#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
++#include "chrome/browser/screen_ai/screen_ai_install_state.h"
++#endif
+ #include "third_party/blink/public/common/associated_interfaces/associated_interface_provider.h"
+
+ namespace {
+@@ -88,6 +91,7 @@ bool MaybeShowFeaturePromo(const base::Feature& feature,
+   return true;
+ }
+
++#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+ void MaybeHideSearchifyFeaturePromo(tabs::TabInterface* tab_interface) {
+   auto* user_education_interface = BrowserUserEducationInterface::From(
+       tab_interface->GetBrowserWindowInterface());
+@@ -97,6 +101,8 @@ void MaybeHideSearchifyFeaturePromo(tabs::TabInterface* tab_interface) {
+   }
+ }
+
++#endif
++
+ void LogGlicSummarizeMetrics(content::RenderFrameHost& render_frame_host) {
+   content::WebContents* web_contents_to_use =
+       GetWebContentsToUse(render_frame_host);
+@@ -229,6 +235,7 @@ void ChromePDFDocumentHelperClient::SetPluginCanSave(
+   }
+ }
+
++#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+ void ChromePDFDocumentHelperClient::OnSearchifyStarted(
+     content::RenderFrameHost& render_frame_host) {
+   // Show the promo only when ScreenAI component is available and OCR can be
+@@ -248,3 +255,4 @@ void ChromePDFDocumentHelperClient::OnSearchifyStarted(
+   tab_subscriptions_.push_back(tab->RegisterWillDeactivate(
+       base::BindRepeating(&MaybeHideSearchifyFeaturePromo)));
+ }
++#endif
+diff --git a/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.h b/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.h
+index dd207dd..d309829 100644
+--- a/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.h
++++ b/chrome/browser/ui/pdf/chrome_pdf_document_helper_client.h
+@@ -32,7 +32,9 @@ class ChromePDFDocumentHelperClient : public pdf::PDFDocumentHelperClient {
+   void OnSaveURL() override;
+   void SetPluginCanSave(content::RenderFrameHost& render_frame_host,
+                         bool can_save) override;
++#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+   void OnSearchifyStarted(content::RenderFrameHost& render_frame_host) override;
++#endif
+
+   void OnPdfTextExtracted(content::GlobalRenderFrameHostId render_frame_host_id,
+                           const std::u16string& text);
 diff --git a/chrome/browser/ui/permission_bubble/BUILD.gn b/chrome/browser/ui/permission_bubble/BUILD.gn
 index 0939c2f..7aa32ce 100644
 --- a/chrome/browser/ui/permission_bubble/BUILD.gn
@@ -2269,6 +3575,26 @@ index 4452833..5047dd1 100644
  
  import("//build/config/compiler/compiler.gni")
  import("//chrome/common/features.gni")
+diff --git a/chrome/browser/ui/read_anything/read_anything_service.cc b/chrome/browser/ui/read_anything/read_anything_service.cc
+index aff2989..6674cdd 100644
+--- a/chrome/browser/ui/read_anything/read_anything_service.cc
++++ b/chrome/browser/ui/read_anything/read_anything_service.cc
+@@ -63,6 +63,7 @@ void ReadAnythingService::SetupDesktopEngine() {
+
+   // Install the TTS extension via the component updater if the
+   // component updater flag is enabled.
++#if !BUILDFLAG(IS_CERULIA)
+   if (!features::IsWasmTtsEngineAutoInstallDisabled()) {
+     // Trigger an on-demand update of the engine to ensure the TTS extension
+     // is available to provide natural voices as soon as reading mode is opened.
+@@ -74,6 +75,7 @@ void ReadAnythingService::SetupDesktopEngine() {
+     component_updater::WasmTtsEngineComponentInstallerPolicy::
+         GetWasmTTSEngineDirectory(base::BindOnce(InstallComponent));
+   }
++#endif
+ }
+ #endif  // !BUILDFLAG(IS_CHROMEOS)
+
 diff --git a/chrome/browser/ui/safety_hub/BUILD.gn b/chrome/browser/ui/safety_hub/BUILD.gn
 index ac43366..b6808b0 100644
 --- a/chrome/browser/ui/safety_hub/BUILD.gn
@@ -2321,6 +3647,58 @@ index 9b74cce..9e549d4 100644
  assert(toolkit_views)
  
  source_set("sharing_hub") {
+diff --git a/chrome/browser/ui/sharing_hub/sharing_hub_bubble_controller.h b/chrome/browser/ui/sharing_hub/sharing_hub_bubble_controller.h
+index 6105325..ed2b55c 100644
+--- a/chrome/browser/ui/sharing_hub/sharing_hub_bubble_controller.h
++++ b/chrome/browser/ui/sharing_hub/sharing_hub_bubble_controller.h
+@@ -39,7 +39,7 @@ class SharingHubBubbleController {
+   // Returns true if the omnibox icon should be shown.
+   virtual bool ShouldOfferOmniboxIcon() = 0;
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+   // This method returns the set of first-party actions, which are actions
+   // internal to Chrome. Third-party actions (those outside Chrome) are
+   // currently not supported.
+diff --git a/chrome/browser/ui/signin/signin_view_controller.cc b/chrome/browser/ui/signin/signin_view_controller.cc
+index 51486e8..7c4398a 100644
+--- a/chrome/browser/ui/signin/signin_view_controller.cc
++++ b/chrome/browser/ui/signin/signin_view_controller.cc
+@@ -1081,7 +1081,7 @@ void SigninViewController::OnBubbleClosed(views::Widget::ClosedReason reason) {
+   }
+ }
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ void SigninViewController::ShowModalHistorySyncOptInDialog(
+     bool should_close_modal_dialog,
+     HistorySyncOptinHelper::FlowCompletedCallback callback) {
+diff --git a/chrome/browser/ui/signin/signin_view_controller.h b/chrome/browser/ui/signin/signin_view_controller.h
+index 075992d..4bc0bc6 100644
+--- a/chrome/browser/ui/signin/signin_view_controller.h
++++ b/chrome/browser/ui/signin/signin_view_controller.h
+@@ -221,7 +221,7 @@ class SigninViewController {
+                               signin_metrics::AccessPoint access_point);
+ #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+   // Shows the modal history sync opt in dialog as a browser-modal dialog on top
+   // of the `browser_`'s window. Executes the provided callback when the dialog
+   // closes.
+diff --git a/chrome/browser/ui/signin/signin_view_controller_delegate.h b/chrome/browser/ui/signin/signin_view_controller_delegate.h
+index 0a3609a..0e6023f 100644
+--- a/chrome/browser/ui/signin/signin_view_controller_delegate.h
++++ b/chrome/browser/ui/signin/signin_view_controller_delegate.h
+@@ -42,7 +42,7 @@ class SigninViewControllerDelegate {
+   SigninViewControllerDelegate& operator=(const SigninViewControllerDelegate&) =
+       delete;
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+   // Returns a platform-specific SigninViewControllerDelegate instance that
+   // displays the modal history sync opt in dialog. The returned object should
+   // delete itself when the window it's managing is closed.
 diff --git a/chrome/browser/ui/startup/default_browser_prompt/BUILD.gn b/chrome/browser/ui/startup/default_browser_prompt/BUILD.gn
 index b3630eb..f8a5b45 100644
 --- a/chrome/browser/ui/startup/default_browser_prompt/BUILD.gn
@@ -2334,6 +3712,37 @@ index b3630eb..f8a5b45 100644
         "Default browser prompts exist only on non-Chromeos desktop platforms")
  
  source_set("default_browser_prompt") {
+diff --git a/chrome/browser/ui/startup/google_chrome_scheme_util.cc b/chrome/browser/ui/startup/google_chrome_scheme_util.cc
+index dd31b97..b97909c 100644
+--- a/chrome/browser/ui/startup/google_chrome_scheme_util.cc
++++ b/chrome/browser/ui/startup/google_chrome_scheme_util.cc
+@@ -24,7 +24,7 @@ namespace startup {
+
+ namespace {
+
+-bool TryStripSchemePrefix(base::FilePath::StringViewType& arg,
++[[maybe_unused]] bool TryStripSchemePrefix(base::FilePath::StringViewType& arg,
+                           std::string_view scheme) {
+   if (arg.size() <= scheme.size() ||
+       !base::EqualsCaseInsensitiveASCII(arg.substr(0, scheme.size()), scheme)) {
+@@ -52,6 +52,9 @@ bool TryStripSchemePrefix(base::FilePath::StringViewType& arg,
+ }  // namespace
+
+ bool StripGoogleChromeScheme(base::FilePath::StringViewType& arg) {
++#if BUILDFLAG(IS_CERULIA)
++  return false;
++#else
+   const std::string direct_launch_scheme =
+       shell_integration::GetDirectLaunchUrlScheme();
+
+@@ -75,6 +78,7 @@ bool StripGoogleChromeScheme(base::FilePath::StringViewType& arg) {
+
+   arg = temp;
+   return true;
++#endif
+ }
+
+ std::optional<GURL> ExtractGoogleChromeSchemeInnerUrl(const GURL& url) {
 diff --git a/chrome/browser/ui/tab_contents/BUILD.gn b/chrome/browser/ui/tab_contents/BUILD.gn
 index d80a6bb..7dd24d3 100644
 --- a/chrome/browser/ui/tab_contents/BUILD.gn
@@ -2386,6 +3795,19 @@ index e6ab6f6..1b311ed 100644
  
  import("//chrome/common/features.gni")
  
+diff --git a/chrome/browser/ui/tabs/tab_features.cc b/chrome/browser/ui/tabs/tab_features.cc
+index bc80913..c2c049f 100644
+--- a/chrome/browser/ui/tabs/tab_features.cc
++++ b/chrome/browser/ui/tabs/tab_features.cc
+@@ -222,7 +222,7 @@
+ #endif
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/contextual_tasks/contextual_tasks_tab_navigation_observer.h"
+ #include "chrome/browser/contextual_tasks/contextual_tasks_tab_visit_tracker.h"
+ #include "chrome/browser/contextual_tasks/search_journey_tab_feature.h"
 diff --git a/chrome/browser/ui/toasts/BUILD.gn b/chrome/browser/ui/toasts/BUILD.gn
 index bec505f..f80d989 100644
 --- a/chrome/browser/ui/toasts/BUILD.gn
@@ -2694,6 +4116,52 @@ index 1decd49..d32ab1a 100644
    source_set("profile_menu_view") {
      public = [ "profile_menu_view.h" ]
      sources = [ "profile_menu_view.cc" ]
+diff --git a/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.cc b/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.cc
+index 01264f0..66b8872 100644
+--- a/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.cc
++++ b/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.cc
+@@ -67,7 +67,7 @@
+ #include "chrome/browser/ui/webui/signin/signin_ui_error.h"
+ #endif  // !BUILDFLAG(IS_CHROMEOS)
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/ui/webui/signin/history_sync_optin/history_sync_optin_ui.h"
+ #include "chrome/browser/ui/webui/signin/managed_user_profile_notice_ui.h"
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+@@ -122,7 +122,8 @@ class WidgetAutoResizingLayout : public views::FillLayout {
+
+ }  // namespace
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || \
++    BUILDFLAG(IS_CERULIA)
+ std::unique_ptr<views::WebView>
+ SigninViewControllerDelegateViews::CreateHistorySyncOptInWebView(
+     BrowserWindowInterface* browser,
+@@ -554,7 +555,7 @@ END_METADATA
+ // SigninViewControllerDelegate static methods
+ // --------------------------------------------------------------------
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // static
+ SigninViewControllerDelegate*
+ SigninViewControllerDelegate::CreateSyncHistoryOptInDelegate(
+diff --git a/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.h b/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.h
+index 87f9758..c08b064 100644
+--- a/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.h
++++ b/chrome/browser/ui/views/profiles/signin_view_controller_delegate_views.h
+@@ -54,7 +54,8 @@ class SigninViewControllerDelegateViews
+   SigninViewControllerDelegateViews& operator=(
+       const SigninViewControllerDelegateViews&) = delete;
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_CERULIA)
+   static std::unique_ptr<views::WebView> CreateHistorySyncOptInWebView(
+       BrowserWindowInterface* browser,
+       bool should_close_modal_dialog,
 diff --git a/chrome/browser/ui/views/relaunch_notification/BUILD.gn b/chrome/browser/ui/views/relaunch_notification/BUILD.gn
 index db8698c..12f0916 100644
 --- a/chrome/browser/ui/views/relaunch_notification/BUILD.gn
@@ -2759,6 +4227,58 @@ index babf845..05ffc09 100644
  
  import("//build/config/ui.gni")
  import("//ui/webui/webui_features.gni")
+diff --git a/chrome/browser/ui/views/user_education/browser_user_education_service.cc b/chrome/browser/ui/views/user_education/browser_user_education_service.cc
+index bd7b7bc..dbb4914 100644
+--- a/chrome/browser/ui/views/user_education/browser_user_education_service.cc
++++ b/chrome/browser/ui/views/user_education/browser_user_education_service.cc
+@@ -1228,13 +1228,15 @@ void MaybeRegisterChromeFeaturePromos(
+                             kBrowserViewElementId, elements[0]->context());
+                 std::vector<ContentsWebView*> contents_web_views =
+                     browser_view->GetAllVisibleContentsWebViews();
+-                for (auto* contents_web_view : contents_web_views) {
++                for ([[maybe_unused]] auto* contents_web_view : contents_web_views) {
++#if !BUILDFLAG(IS_CERULIA)
+                   auto* pdf_doc_helper =
+                       pdf::PDFDocumentHelper::MaybeGetForWebContents(
+                           *contents_web_view->GetWebContents());
+                   if (pdf_doc_helper && pdf_doc_helper->SearchifyStarted()) {
+                     return elements[0];
+                   }
++#endif
+                 }
+                 return nullptr;
+               }))));
+diff --git a/chrome/browser/ui/web_applications/web_app_dialogs.h b/chrome/browser/ui/web_applications/web_app_dialogs.h
+index a854ba3..acc0fe7 100644
+--- a/chrome/browser/ui/web_applications/web_app_dialogs.h
++++ b/chrome/browser/ui/web_applications/web_app_dialogs.h
+@@ -25,7 +25,7 @@
+ #include "ui/gfx/native_ui_types.h"
+
+ static_assert(BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+-              BUILDFLAG(IS_CHROMEOS));
++              BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA));
+
+ class BrowserWindowInterface;
+ class GURL;
+diff --git a/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc b/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc
+index 189ccbf..7394d28 100644
+--- a/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc
++++ b/chrome/browser/ui/web_applications/web_app_ui_manager_impl.cc
+@@ -962,11 +962,13 @@ void WebAppUiManagerImpl::MaybeShowIPHPromoForAppsLaunchedViaLinkCapturing(
+     return;
+   }
+
++#if !BUILDFLAG(IS_CERULIA)
+   web_app::PostCallbackOnBrowserActivation(
+       app_browser, kToolbarAppMenuButtonElementId,
+       base::BindOnce(
+           &WebAppUiManagerImpl::ShowIPHPromoForAppsLaunchedViaLinkCapturing,
+           weak_ptr_factory_.GetWeakPtr(), app_browser, app_id));
++#endif
+ }
+
+ void WebAppUiManagerImpl::OnBrowserCreated(BrowserWindowInterface* browser) {
 diff --git a/chrome/browser/ui/webui/BUILD.gn b/chrome/browser/ui/webui/BUILD.gn
 index 69bbe48..058779c 100644
 --- a/chrome/browser/ui/webui/BUILD.gn
@@ -2837,6 +4357,49 @@ index 8d3a3a3..0c15721 100644
  
  source_set("app_management") {
    sources = [
+diff --git a/chrome/browser/ui/webui/certificate_manager/certificate_manager_ui.cc b/chrome/browser/ui/webui/certificate_manager/certificate_manager_ui.cc
+index 11981e1..9c326d0 100644
+--- a/chrome/browser/ui/webui/certificate_manager/certificate_manager_ui.cc
++++ b/chrome/browser/ui/webui/certificate_manager/certificate_manager_ui.cc
+@@ -95,8 +95,10 @@ void AddCertificateManagerV2Strings(content::WebUIDataSource* html_source) {
+        IDS_SETTINGS_CERTIFICATE_MANAGER_V2_IMPORT_AND_BIND_BUTTON_ARIA_LABEL},
+       {"certificateManagerV2EnterPasswordTitle",
+        IDS_SETTINGS_CERTIFICATE_MANAGER_V2_ENTER_PASSWORD_TITLE},
++#if !BUILDFLAG(IS_CERULIA)
+       {"certificateManagerV2PlatformCertsTitle",
+        IDS_SETTINGS_CERTIFICATE_MANAGER_V2_PLATFORM_CERTS_TITLE},
++#endif
+       {"certificateManagerV2PlatformCertsToggleLabel",
+        IDS_SETTINGS_CERTIFICATE_MANAGER_V2_PLATFORM_CERTS_TOGGLE_LABEL},
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+@@ -136,10 +138,14 @@ void AddCertificateManagerV2Strings(content::WebUIDataSource* html_source) {
+       {"menu", IDS_MENU},
+       {"close", IDS_CLOSE},
+ #endif  // BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CERULIA)
+       {"certificateManagerV2PlatformCertsViewLink",
+        IDS_SETTINGS_CERTIFICATE_MANAGER_V2_PLATFORM_CERTS_VIEW_LINK},
++#endif
++#if !BUILDFLAG(IS_CERULIA)
+       {"certificateManagerV2Platform",
+        IDS_SETTINGS_CERTIFICATE_MANAGER_V2_PLATFORM},
++#endif
+       {"certificateManagerV2SubpageBackButtonAriaLabel",
+        IDS_CERTIFICATE_MANAGER_V2_SUBPAGE_BACK_BUTTON_ARIA_LABEL},
+       {"certificateManagerV2SubpageBackButtonAriaRoleDescription",
+diff --git a/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc b/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc
+index 07fcf83..d3babfe 100644
+--- a/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc
++++ b/chrome/browser/ui/webui/chrome_web_ui_controller_factory.cc
+@@ -180,7 +180,7 @@ WebUIFactoryFunction GetWebUIFactoryFunction(Profile* profile,
+ // from the disk.
+ // `callback` is always run asynchronously for consistency with how extensions
+ // favicons are read.
+-void ReadIsolatedWebAppFaviconsFromDisk(
++[[maybe_unused]] void ReadIsolatedWebAppFaviconsFromDisk(
+     Profile* profile,
+     const GURL& page_url,
+     favicon_base::FaviconResultsCallback callback) {
 diff --git a/chrome/browser/ui/webui/intro/BUILD.gn b/chrome/browser/ui/webui/intro/BUILD.gn
 index 8ce64af..b172f69 100644
 --- a/chrome/browser/ui/webui/intro/BUILD.gn
@@ -2915,6 +4478,151 @@ index ab9b2c5..9e216a9 100644
  
  mojom("mojom") {
    sources = [
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+index dfa1780..c2afc0d 100644
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -1125,11 +1125,13 @@ void AddGlicStrings(content::WebUIDataSource* html_source, Profile* profile) {
+
+   html_source->AddString("glicActivityButtonUrl", chrome::kGlicActivityUrl);
+
++#if !BUILDFLAG(IS_CERULIA)
+   html_source->AddLocalizedString(
+       "glicOsWidgetToggle",
+       base::FeatureList::IsEnabled(features::kGlicHotkeyLocalScope)
+           ? IDS_SETTINGS_GLIC_OS_WIDGET_TOGGLE_SHORTCUT_EXCLUDED
+           : IDS_SETTINGS_GLIC_OS_WIDGET_TOGGLE);
++#endif
+   html_source->AddLocalizedString(
+       "glicDefaultTabAccessWhenOn2",
+       glic::GlicEnabling::EnablementForProfile(profile).EligibleForLive()
+@@ -3134,7 +3136,9 @@ void AddSearchStrings(content::WebUIDataSource* html_source, Profile* profile) {
+       {"controlledByExtensionWithoutDisableOption",
+        IDS_SETTINGS_CONTROLLED_BY_EXTENSION_WITH_MANAGE_OPTION},
+       {"omniboxEverywhereTitle", IDS_SETTINGS_OMNIBOX_EVERYWHERE_TITLE},
++#if !BUILDFLAG(IS_CERULIA)
+       {"omniboxEverywhereToggleTitle", IDS_SETTINGS_OMNIBOX_EVERYWHERE_TOGGLE},
++#endif
+       {"omniboxEverywhereToggleSublabel",
+        IDS_SETTINGS_OMNIBOX_EVERYWHERE_TOGGLE_SUBLABEL},
+       {"omniboxEverywhereShortcutTitle",
+diff --git a/chrome/browser/ui/webui/settings/site_settings_handler.cc b/chrome/browser/ui/webui/settings/site_settings_handler.cc
+index 80f6b91..bae380b 100644
+--- a/chrome/browser/ui/webui/settings/site_settings_handler.cc
++++ b/chrome/browser/ui/webui/settings/site_settings_handler.cc
+@@ -2051,9 +2051,9 @@ void SiteSettingsHandler::SendZoomLevels() {
+                     *b.GetDict().FindString(site_settings::kDisplayName);
+                 return name_a < name_b;
+               });
++  }
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+         // BUILDFLAG(IS_CHROMEOS)
+-  }
+
+   content::HostZoomMap* host_zoom_map =
+       content::HostZoomMap::GetDefaultForBrowserContext(profile_);
+@@ -2553,9 +2553,12 @@ void SiteSettingsHandler::HandleGetSubAppsPermissionExplanation(
+         result.Set("parentAppName", registrar.GetAppShortName(parent_app_id));
+         GURL parent_app_url = registrar.GetAppStartUrl(parent_app_id);
+         std::string parent_url_string =
++#if !BUILDFLAG(IS_CERULIA)
+             parent_app_url.SchemeIs(webapps::kIsolatedAppScheme)
+                 ? parent_app_url.spec()
+-                : url::Origin::Create(parent_app_url).Serialize();
++                :
++#endif
++            url::Origin::Create(parent_app_url).Serialize();
+         result.Set("parentAppOrigin", parent_url_string);
+       }
+     }
+diff --git a/chrome/browser/ui/webui/side_panel/read_anything/BUILD.gn b/chrome/browser/ui/webui/side_panel/read_anything/BUILD.gn
+index cb396fa..1767dc3 100644
+--- a/chrome/browser/ui/webui/side_panel/read_anything/BUILD.gn
++++ b/chrome/browser/ui/webui/side_panel/read_anything/BUILD.gn
+@@ -45,7 +45,6 @@ source_set("read_anything") {
+     "//chrome/browser/reader_mode",
+     "//chrome/browser/resources/side_panel/read_anything:resources",
+     "//chrome/browser/resources/side_panel/shared:resources_grit",
+-    "//chrome/browser/screen_ai:screen_ai_service_router_factory",
+     "//chrome/browser/speech",
+     "//chrome/browser/translate",
+     "//chrome/browser/ui:accelerator_table",
+@@ -85,6 +84,9 @@ source_set("read_anything") {
+   if (is_mac) {
+     deps += [ "//chrome/browser:global_keyboard_shortcuts_mac" ]
+   }
++  if (!is_cerulia) {
++    deps += [ "//chrome/browser/screen_ai:screen_ai_service_router_factory" ]
++  }
+ }
+
+ source_set("unit_tests") {
+diff --git a/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.cc b/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.cc
+index 8b2dbf3..f9f87c6 100644
+--- a/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.cc
++++ b/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.cc
+@@ -26,8 +26,10 @@
+ #include "chrome/browser/language/language_model_manager_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/reader_mode/reader_mode_service_factory.h"
++#if !BUILDFLAG(IS_CERULIA)
+ #include "chrome/browser/screen_ai/screen_ai_service_router.h"
+ #include "chrome/browser/screen_ai/screen_ai_service_router_factory.h"
++#endif
+ #include "chrome/browser/speech/extension_api/tts_engine_extension_api.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/ui/read_anything/read_anything_controller.h"
+@@ -542,6 +544,7 @@ ReadAnythingUntrustedPageHandler::ReadAnythingUntrustedPageHandler(
+   prefs_lang = language::ExtractBaseLanguage(prefs_lang);
+   SetDefaultLanguageCode(prefs_lang);
+
++#if !BUILDFLAG(IS_CERULIA)
+   if (use_screen_ai_service_) {
+     screen_ai::ScreenAIServiceRouterFactory::GetForBrowserContext(profile_)
+         ->GetServiceStateAsync(
+@@ -550,6 +553,7 @@ ReadAnythingUntrustedPageHandler::ReadAnythingUntrustedPageHandler(
+                 &ReadAnythingUntrustedPageHandler::OnScreenAIServiceInitialized,
+                 weak_factory_.GetWeakPtr()));
+   }
++#endif
+
+   if (features::IsReadAnythingWithReadabilityEnabled()) {
+     // Set the JavaScript world ID.
+diff --git a/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.h b/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.h
+index 9a4cbc7..f32accc 100644
+--- a/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.h
++++ b/chrome/browser/ui/webui/side_panel/read_anything/read_anything_untrusted_page_handler.h
+@@ -552,7 +552,7 @@ class ReadAnythingUntrustedPageHandler :
+   // The translation state last sent to the page, or nullopt if none has been
+   // sent yet.
+   std::optional<bool> last_sent_is_translated_;
+-  const bool use_screen_ai_service_;
++  [[maybe_unused]] const bool use_screen_ai_service_;
+
+ #if BUILDFLAG(IS_CHROMEOS)
+   // The ChromeOS language pack manager can't handle more than one language
+diff --git a/chrome/browser/ui/webui/signin/BUILD.gn b/chrome/browser/ui/webui/signin/BUILD.gn
+index d6c3d58..916aa96 100644
+--- a/chrome/browser/ui/webui/signin/BUILD.gn
++++ b/chrome/browser/ui/webui/signin/BUILD.gn
+@@ -131,7 +131,7 @@ source_set("signin") {
+     ]
+   }
+
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_cerulia) {
+     sources += [
+       "history_sync_optin/history_sync_optin_handler.h",
+       "history_sync_optin/history_sync_optin_ui.h",
+@@ -218,7 +218,7 @@ source_set("signin_impl") {
+     ]
+   }
+
+-  if (is_win || is_mac || is_linux) {
++  if (is_win || is_mac || is_linux || is_cerulia) {
+     sources += [
+       "history_sync_optin/history_sync_optin_handler.cc",
+       "history_sync_optin/history_sync_optin_ui.cc",
 diff --git a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/BUILD.gn b/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/BUILD.gn
 index 3fddc06..0e80be9 100644
 --- a/chrome/browser/ui/webui/signin/cross_device_signin_qr_bubble/BUILD.gn
@@ -2975,6 +4683,19 @@ index 4a9d98b..834962e 100644
  assert(!is_fuchsia, "Fuchsia shouldn't use anything in //chrome")
  
  mojom("mojo_bindings") {
+diff --git a/chrome/browser/ui/webui/user_education_internals/user_education_internals_ui.cc b/chrome/browser/ui/webui/user_education_internals/user_education_internals_ui.cc
+index f08f6df..d9ae8f9 100644
+--- a/chrome/browser/ui/webui/user_education_internals/user_education_internals_ui.cc
++++ b/chrome/browser/ui/webui/user_education_internals/user_education_internals_ui.cc
+@@ -44,7 +44,7 @@ UserEducationInternalsUI::UserEducationInternalsUI(content::WebUI* web_ui)
+   content::URLDataSource::Add(profile, std::make_unique<ThemeSource>(profile));
+
+   int32_t version_to_request = CHROME_VERSION_MAJOR;
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_CERULIA)
+   auto* registry = g_browser_process->GetFeatures()->whats_new_registry();
+   CHECK(registry);
+   version_to_request =
 diff --git a/chrome/browser/ui/webui/util/BUILD.gn b/chrome/browser/ui/webui/util/BUILD.gn
 index 5ea6bc6..16921ac 100644
 --- a/chrome/browser/ui/webui/util/BUILD.gn
@@ -3001,6 +4722,50 @@ index 9d235d9..4014831 100644
  
  source_set("zoom") {
    sources = [
+diff --git a/chrome/browser/upgrade_detector/version_history_client.cc b/chrome/browser/upgrade_detector/version_history_client.cc
+index 158183a..d69c127 100644
+--- a/chrome/browser/upgrade_detector/version_history_client.cc
++++ b/chrome/browser/upgrade_detector/version_history_client.cc
+@@ -194,6 +194,9 @@ GURL GetVersionReleasesUrl(base::Version version) {
+
+ #define CURRENT_PLATFORM "chromeos"
+
++#elif BUILDFLAG(IS_CERULIA)
++#define CURRENT_PLATFORM "cerulia"
++
+ #else
+
+ #error Unsupported platform
+diff --git a/chrome/browser/web_applications/web_app.cc b/chrome/browser/web_applications/web_app.cc
+index 8d5f943..39ca4e4 100644
+--- a/chrome/browser/web_applications/web_app.cc
++++ b/chrome/browser/web_applications/web_app.cc
+@@ -733,10 +733,10 @@ void WebApp::SetIsolationData(IsolationData isolation_data) {
+   CHECK(manifest_id_.is_valid()
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+     BUILDFLAG(IS_CHROMEOS)
+-        && manifest_id_.value().SchemeIs(webapps::kIsolatedAppScheme))
++        && manifest_id_.value().SchemeIs(webapps::kIsolatedAppScheme)
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+         // BUILDFLAG(IS_CHROMEOS)
+-      ;
++  );
+   if (isolation_data.pending_update_info().has_value()) {
+     DCHECK_EQ(isolation_data.location().dev_mode(),
+               isolation_data.pending_update_info()->location.dev_mode())
+diff --git a/chrome/browser/web_applications/web_app_install_info.h b/chrome/browser/web_applications/web_app_install_info.h
+index ad0cfcd..0b69e9e 100644
+--- a/chrome/browser/web_applications/web_app_install_info.h
++++ b/chrome/browser/web_applications/web_app_install_info.h
+@@ -41,7 +41,7 @@
+ #include "url/gurl.h"
+
+ static_assert(BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+-              BUILDFLAG(IS_CHROMEOS));
++              BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA));
+
+ namespace web_app {
+
 diff --git a/chrome/chrome_paks.gni b/chrome/chrome_paks.gni
 index b82f482..327dfdc 100644
 --- a/chrome/chrome_paks.gni
@@ -3031,6 +4796,32 @@ index b82f482..327dfdc 100644
          "//chrome/browser/resources/signin/signout_confirmation:resources",
        ]
      }
+diff --git a/chrome/common/chrome_features.cc b/chrome/common/chrome_features.cc
+index e52c75b..4bc059d 100644
+--- a/chrome/common/chrome_features.cc
++++ b/chrome/common/chrome_features.cc
+@@ -69,7 +69,7 @@ BASE_FEATURE(kKeychainKeyProviderUserDataDirProtection,
+ #endif  // BUILDFLAG(IS_MAC)
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+ // Enables or disables the Autofill survey triggered by opening a prompt to
+ // save address info.
+ BASE_FEATURE(kAutofillAddressSurvey, base::FEATURE_DISABLED_BY_DEFAULT);
+diff --git a/chrome/common/chrome_features.h b/chrome/common/chrome_features.h
+index 388dc22..b5467a9 100644
+--- a/chrome/common/chrome_features.h
++++ b/chrome/common/chrome_features.h
+@@ -61,7 +61,7 @@ BASE_DECLARE_FEATURE(kKeychainKeyProviderUserDataDirProtection);
+ #endif  // BUILDFLAG(IS_MAC)
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+ COMPONENT_EXPORT(CHROME_FEATURES) BASE_DECLARE_FEATURE(kAutofillAddressSurvey);
+ COMPONENT_EXPORT(CHROME_FEATURES) BASE_DECLARE_FEATURE(kAutofillCardSurvey);
+ COMPONENT_EXPORT(CHROME_FEATURES) BASE_DECLARE_FEATURE(kAutofillPasswordSurvey);
 diff --git a/chrome/common/chrome_paths.cc b/chrome/common/chrome_paths.cc
 index a7aa254..8c598a4 100644
 --- a/chrome/common/chrome_paths.cc
@@ -3084,6 +4875,65 @@ index a7aa254..8c598a4 100644
  bool PathProvider(int key, base::FilePath* result) {
    // Some keys are just aliases...
    switch (key) {
+diff --git a/chrome/common/chrome_switches.h b/chrome/common/chrome_switches.h
+index ecd7c6b..0360c5b 100644
+--- a/chrome/common/chrome_switches.h
++++ b/chrome/common/chrome_switches.h
+@@ -1065,7 +1065,7 @@ inline constexpr char kDebugPrint[] = "debug-print";
+ #endif
+
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_MAC) || \
+-    BUILDFLAG(IS_WIN)
++    BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CERULIA)
+ // Causes the browser to launch directly in guest mode.
+ inline constexpr char kGuest[] = "guest";
+
+diff --git a/chrome/common/crash_keys.cc b/chrome/common/crash_keys.cc
+index 89519aa..15c6b0e 100644
+--- a/chrome/common/crash_keys.cc
++++ b/chrome/common/crash_keys.cc
+@@ -127,6 +127,7 @@ void AllocateCrashKeyInBrowserAndChildren(std::string_view key,
+ }
+
+ void AppendStringAnnotationsCommandLineSwitch(base::CommandLine* command_line) {
++#if !BUILDFLAG(IS_CERULIA)
+   std::string string_annotations;
+   for (const auto& crash_key : GetCommandLineStringAnnotations()) {
+     if (!string_annotations.empty()) {
+@@ -139,6 +140,7 @@ void AppendStringAnnotationsCommandLineSwitch(base::CommandLine* command_line) {
+     return;
+   }
+   command_line->AppendSwitchASCII(kStringAnnotationsSwitch, string_annotations);
++#endif
+ }
+
+ void SetCrashKeysFromCommandLine(const base::CommandLine& command_line) {
+diff --git a/chrome/common/extensions/api/api_sources.gni b/chrome/common/extensions/api/api_sources.gni
+index deb0594..60c665f 100644
+--- a/chrome/common/extensions/api/api_sources.gni
++++ b/chrome/common/extensions/api/api_sources.gni
+@@ -103,7 +103,7 @@ if (enable_extensions) {
+     schema_sources_ += [ "web_authentication_proxy.webidl" ]
+   }
+
+-  if (is_win || is_mac || is_linux || is_chromeos) {
++  if (is_win || is_mac || is_linux || is_chromeos || is_cerulia) {
+     schema_sources_ += [ "contextual_tasks_private.webidl" ]
+   }
+
+diff --git a/chrome/common/extensions/extension_constants.h b/chrome/common/extensions/extension_constants.h
+index 2520cf5..c1ecc09 100644
+--- a/chrome/common/extensions/extension_constants.h
++++ b/chrome/common/extensions/extension_constants.h
+@@ -175,7 +175,7 @@ inline constexpr base::FilePath::CharType kAimEligibilityExtensionDirName[] =
+ inline constexpr base::FilePath::CharType kNewTabPageExtensionDirName[] =
+     FILE_PATH_LITERAL("new_tab_page_extension");
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_CERULIA)
+ // The extension id of the google tts engine extension to use on-device natural
+ // Google voices.
+ inline constexpr char kTTSEngineExtensionId[] =
 diff --git a/chrome/common/features.gni b/chrome/common/features.gni
 index 586c164..257d170 100644
 --- a/chrome/common/features.gni
@@ -3097,11 +4947,164 @@ index 586c164..257d170 100644
  
    # Enables support for background apps.
    enable_background_contents = !is_android
+diff --git a/chrome/common/webui_url_constants.cc b/chrome/common/webui_url_constants.cc
+index 9a196ab..17535a5 100644
+--- a/chrome/common/webui_url_constants.cc
++++ b/chrome/common/webui_url_constants.cc
+@@ -194,7 +194,7 @@ base::span<const base::cstring_view> ChromeURLHosts() {
+ #endif
+       kChromeUISettingsHost,
+       kChromeUISystemInfoHost,
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+       kChromeUIWhatsNewHost,
+ #endif
+ #endif
+diff --git a/chrome/common/webui_url_constants.h b/chrome/common/webui_url_constants.h
+index 110a53a..fbc3377 100644
+--- a/chrome/common/webui_url_constants.h
++++ b/chrome/common/webui_url_constants.h
+@@ -449,12 +449,12 @@ inline constexpr char kChromeUIWebUIJsErrorURL[] = "chrome://webuijserror/";
+ #endif  // BUILDFLAG(IS_ANDROID)
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_DESKTOP_ANDROID)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_DESKTOP_ANDROID) || BUILDFLAG(IS_CERULIA)
+ inline constexpr char kChromeUIDiscardsHost[] = "discards";
+ inline constexpr char kChromeUIDiscardsURL[] = "chrome://discards/";
+ #endif
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ inline constexpr char kChromeUIDefaultBrowserModalURL[] =
+     "chrome://default-browser-modal/";
+ inline constexpr char kChromeUIDefaultBrowserModalHost[] =
+@@ -481,7 +481,7 @@ inline constexpr char kChromeUILinuxProxyConfigHost[] = "linux-proxy-config";
+ inline constexpr char kChromeUISandboxHost[] = "sandbox";
+ #endif
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ inline constexpr char kChromeUIBrowserSwitchHost[] = "browser-switch";
+ inline constexpr char kChromeUIBrowserSwitchURL[] = "chrome://browser-switch/";
+ inline constexpr char kChromeUIIntroDefaultBrowserSubPage[] = "default-browser";
+diff --git a/chrome/renderer/accessibility/read_anything/read_anything_app_model.cc b/chrome/renderer/accessibility/read_anything/read_anything_app_model.cc
+index caf2489..6eadcc9 100644
+--- a/chrome/renderer/accessibility/read_anything/read_anything_app_model.cc
++++ b/chrome/renderer/accessibility/read_anything/read_anything_app_model.cc
+@@ -639,7 +639,7 @@ void ReadAnythingAppModel::SetTreeInfoUrlInformation(
+                       url.GetPath().starts_with("/document") &&
+                       !url.ExtractFileName().empty();
+
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+   tree_info.is_whats_new = url.SchemeIs(content::kChromeUIScheme) &&
+                            url.host() == chrome::kChromeUIWhatsNewHost;
+ #endif
+diff --git a/chrome/renderer/accessibility/read_anything/read_anything_node_utils.cc b/chrome/renderer/accessibility/read_anything/read_anything_node_utils.cc
+index 2282306..48bad4f 100644
+--- a/chrome/renderer/accessibility/read_anything/read_anything_node_utils.cc
++++ b/chrome/renderer/accessibility/read_anything/read_anything_node_utils.cc
+@@ -62,6 +62,7 @@ bool IsIgnored(const ui::AXNode* const ax_node, bool is_pdf) {
+   // text node but keep the `kContentInfo` so a line break can be inserted in
+   // between pages during `a11y::GetHtmlTagForPDF()`.
+   const ax::mojom::Role role = ax_node->GetRole();
++#if !BUILDFLAG(IS_CERULIA)
+   if (is_pdf) {
+     // The text content of the aforementioned `kBanner` or `kContentInfo` node
+     // is the same as the text content of its child static text node.
+@@ -79,6 +80,8 @@ bool IsIgnored(const ui::AXNode* const ax_node, bool is_pdf) {
+     }
+   }
+
++#endif
++
+   // Ignore interactive elements, except for text fields and aria-related
+   // support fields.
+   return (ui::IsControl(role) && !ui::IsTextField(role)) || ui::IsSelect(role);
+@@ -164,12 +167,14 @@ std::string GetHtmlTagForPDF(const ui::AXNode* ax_node,
+       return GetHeadingHtmlTagForPDF(ax_node, html_tag);
+     // Add a line break after each page of an inaccessible PDF for readability
+     // since there is no other formatting included in the OCR output.
++#if !BUILDFLAG(IS_CERULIA)
+     case ax::mojom::Role::kContentInfo:
+       if (ax_node->GetTextContentUTF8() ==
+           l10n_util::GetStringUTF8(IDS_PDF_OCR_RESULT_END)) {
+         return "br";
+       }
+       [[fallthrough]];
++#endif
+     default:
+       return html_tag.empty() ? "span" : html_tag;
+   }
+diff --git a/chrome/renderer/chrome_content_renderer_client.cc b/chrome/renderer/chrome_content_renderer_client.cc
+index 47833d7..6a85469 100644
+--- a/chrome/renderer/chrome_content_renderer_client.cc
++++ b/chrome/renderer/chrome_content_renderer_client.cc
+@@ -1513,7 +1513,7 @@ ChromeContentRendererClient::GetSupportedKeySystems(
+ #if BUILDFLAG(ENABLE_LIBRARY_CDMS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+   return GetChromeKeySystems(render_frame, std::move(cb));
+ #else
+-  std::move(cb).Run({});
++  std::move(cb).Run({}, {});
+   return nullptr;
+ #endif
+ }
 diff --git a/chrome/test/BUILD.gn b/chrome/test/BUILD.gn
-index 6875493..39a14ea 100644
+index 6875493..c1296a2 100644
 --- a/chrome/test/BUILD.gn
 +++ b/chrome/test/BUILD.gn
-@@ -3213,13 +3213,16 @@ test("unit_tests") {
+@@ -1354,7 +1354,6 @@ if (!is_android) {
+       "//chrome/browser/renderer_context_menu:browser_tests",
+       "//chrome/browser/renderer_host:browser_tests",
+       "//chrome/browser/safe_browsing:browser_tests",
+-      "//chrome/browser/screen_ai:browser_tests",
+       "//chrome/browser/search:browser_tests",
+       "//chrome/browser/search_engines:browser_tests",
+       "//chrome/browser/send_tab_to_self:browser_tests",
+@@ -1375,7 +1374,6 @@ if (!is_android) {
+       "//chrome/browser/sync:browser_tests",
+       "//chrome/browser/sync_tab_context:browser_tests",
+       "//chrome/browser/tab_contents:browser_tests",
+-      "//chrome/browser/text_detection:browser_tests",
+       "//chrome/browser/themes:browser_tests",
+       "//chrome/browser/tracing:browser_tests",
+       "//chrome/browser/translate:browser_tests",
+@@ -1515,6 +1513,12 @@ if (!is_android) {
+       "//components/origin_trials/test",
+       "//components/record_replay/content/renderer:browser_tests",
+     ]
++    if (!is_cerulia) {
++      deps += [
++        "//chrome/browser/screen_ai:browser_tests",
++        "//chrome/browser/text_detection:browser_tests",
++      ]
++    }
+
+     # Runtime dependencies
+     data_deps = [
+@@ -3156,7 +3160,6 @@ test("unit_tests") {
+     # TODO(crbug.com/417513088): Maybe merge with the non-android `deps`
+     # declaration above?
+     deps += [
+-      "../browser/screen_ai:screen_ai_install_state",
+       "//chrome:packed_resources",
+       "//chrome/browser/apps/app_service:unit_tests",
+       "//chrome/browser/apps/app_service/app_icon:unit_tests",
+@@ -3170,12 +3173,10 @@ test("unit_tests") {
+       "//chrome/browser/notebooks:unit_tests",
+       "//chrome/browser/omnibox:unit_tests",
+       "//chrome/browser/profile_resetter:unit_tests",
+-      "//chrome/browser/screen_ai:unit_tests",
+       "//chrome/browser/search_engine_choice:unit_tests",
+       "//chrome/browser/sensor:unit_tests",
+       "//chrome/browser/support_tool:unit_tests",
+       "//chrome/browser/task_manager:unit_tests",
+-      "//chrome/browser/text_detection:unit_tests",
+       "//chrome/browser/ui/actions:unit_tests",
+       "//chrome/browser/ui/color:unit_tests",
+       "//chrome/browser/ui/commerce:unit_tests",
+@@ -3213,12 +3214,22 @@ test("unit_tests") {
        "//chrome/browser/ui/window_feature_controller:unit_tests",
        "//chrome/browser/ui/window_sizer:unit_tests",
        "//chrome/browser/ui/zoom:unit_tests",
@@ -3111,14 +5114,116 @@ index 6875493..39a14ea 100644
        "//ui/web_dialogs:web_dialogs_unittests",
        "//ui/webui/tracked_element:unit_tests",
      ]
- 
++    if (!is_cerulia) {
++      deps += [
++        "../browser/screen_ai:screen_ai_install_state",
++        "//chrome/browser/screen_ai:unit_tests",
++        "//chrome/browser/text_detection:unit_tests",
++      ]
++    }
++
 +    if (enable_speech_service) {
 +      deps += [ "//chrome/services/speech:unit_tests" ]
 +    }
-+
+
      data += [ "//chromeos/ash/experiences/arc/test/data/icons/" ]
- 
-     if (include_js2gtest_tests && is_chromeos) {
+
+diff --git a/chrome/utility/BUILD.gn b/chrome/utility/BUILD.gn
+index d319142..7f2bc66 100644
+--- a/chrome/utility/BUILD.gn
++++ b/chrome/utility/BUILD.gn
+@@ -105,7 +105,7 @@ static_library("utility") {
+       "importer/profile_import_impl.cc",
+       "importer/profile_import_impl.h",
+     ]
+-    if (!is_chromeos) {
++    if (!is_chromeos && !is_cerulia) {
+       sources += [
+         "importer/firefox_importer.cc",
+         "importer/firefox_importer.h",
+@@ -117,7 +117,7 @@ static_library("utility") {
+         "importer/safari_importer.mm",
+       ]
+     }
+-    if (!is_mac && !is_chromeos) {
++    if (!is_mac && !is_chromeos && !is_cerulia) {
+       # NSS decryptor is not needed on ChromeOS. Additionally, it depends on
+       # system NSS that is unavailable on MacOS/Fuchsia.
+       sources += [
+@@ -151,8 +151,10 @@ static_library("utility") {
+       "//components/user_data_importer/content",
+       "//components/user_data_importer/utility:bookmarks",
+       "//services/proxy_resolver:lib",
+-      "//services/screen_ai",
+     ]
++    if (enable_screen_ai_service) {
++      deps += [ "//services/screen_ai" ]
++    }
+   }
+
+   if (enable_extensions) {
+diff --git a/chrome/utility/importer/importer_creator.cc b/chrome/utility/importer/importer_creator.cc
+index 5f8f27c..ef179ae 100644
+--- a/chrome/utility/importer/importer_creator.cc
++++ b/chrome/utility/importer/importer_creator.cc
+@@ -7,7 +7,9 @@
+ #include "base/notreached.h"
+ #include "build/build_config.h"
+ #include "chrome/utility/importer/bookmarks_file_importer.h"
++#if !BUILDFLAG(IS_CERULIA)
+ #include "chrome/utility/importer/firefox_importer.h"
++#endif
+
+ #if BUILDFLAG(IS_WIN)
+ #include "chrome/common/importer/edge_importer_utils_win.h"
+@@ -36,7 +38,7 @@ scoped_refptr<Importer> CreateImporterByType(
+ #endif
+     case user_data_importer::TYPE_BOOKMARKS_FILE:
+       return new BookmarksFileImporter();
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_CERULIA)
+     case user_data_importer::TYPE_FIREFOX:
+       return new FirefoxImporter();
+ #endif
+diff --git a/chrome/utility/services.cc b/chrome/utility/services.cc
+index 648d54c..87cb742 100644
+--- a/chrome/utility/services.cc
++++ b/chrome/utility/services.cc
+@@ -74,8 +74,10 @@
+ #include "components/mirroring/service/mirroring_service.h"
+ #include "services/proxy_resolver/proxy_resolver_factory_impl.h"  // nogncheck
+ #include "services/proxy_resolver/public/mojom/proxy_resolver.mojom.h"
++#if !BUILDFLAG(IS_CERULIA)
+ #include "services/screen_ai/public/mojom/screen_ai_factory.mojom.h"  // nogncheck
+ #include "services/screen_ai/screen_ai_service_impl.h"  // nogncheck
++#endif
+ #endif  // !BUILDFLAG(IS_ANDROID)
+
+ #if BUILDFLAG(ENABLE_MEDIA_REMOTING_REDIRECTION)
+@@ -317,11 +319,13 @@ auto RunReadingModeMetricsService(
+       std::move(receiver));
+ }
+
++#if !BUILDFLAG(IS_CERULIA)
+ auto RunScreenAIServiceFactory(
+     mojo::PendingReceiver<screen_ai::mojom::ScreenAIServiceFactory> receiver) {
+   return std::make_unique<screen_ai::ScreenAIService>(std::move(receiver));
+ }
+ #endif
++#endif
+
+ #if (BUILDFLAG(SAFE_BROWSING_DOWNLOAD_PROTECTION) && \
+      !BUILDFLAG(IS_ANDROID)) ||                      \
+@@ -529,7 +533,9 @@ void RegisterMainThreadServices(mojo::ServiceFactory& services) {
+   services.Add(RunProfileImporter);
+   services.Add(RunMirroringService);
+   services.Add(RunReadingModeMetricsService);
++#if !BUILDFLAG(IS_CERULIA)
+   services.Add(RunScreenAIServiceFactory);
++#endif
+ #endif  // !BUILDFLAG(IS_ANDROID)
+
+ #if BUILDFLAG(ENABLE_MEDIA_REMOTING_REDIRECTION)
 diff --git a/components/compose/features.gni b/components/compose/features.gni
 index a646cb4..c2b202a 100644
 --- a/components/compose/features.gni
@@ -3130,6 +5235,214 @@ index a646cb4..c2b202a 100644
 -  enable_compose = is_mac || is_win || is_linux || is_chromeos
 +  enable_compose = is_cerulia || is_mac || is_win || is_linux || is_chromeos
  }
+diff --git a/components/content_settings/core/browser/website_settings_registry.cc b/components/content_settings/core/browser/website_settings_registry.cc
+index acb195d..6178c43 100644
+--- a/components/content_settings/core/browser/website_settings_registry.cc
++++ b/components/content_settings/core/browser/website_settings_registry.cc
+@@ -66,7 +66,8 @@ const WebsiteSettingsInfo* WebsiteSettingsRegistry::Register(
+ #if BUILDFLAG(IS_WIN)
+   if (!(platform & PLATFORM_WINDOWS))
+     return nullptr;
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
++  // Use desktop website settings on the Cerulia desktop.
+   if (!(platform & PLATFORM_LINUX))
+     return nullptr;
+ #elif BUILDFLAG(IS_MAC)
+diff --git a/components/crash/core/app/BUILD.gn b/components/crash/core/app/BUILD.gn
+index 06987b8..768a492 100644
+--- a/components/crash/core/app/BUILD.gn
++++ b/components/crash/core/app/BUILD.gn
+@@ -95,99 +95,109 @@ if (!is_ios) {
+   }
+ }
+
+-static_library("app") {
+-  sources = [
+-    "client_upload_info.cc",
+-    "client_upload_info.h",
+-    "crash_export_thunks.h",
+-    "crash_switches.cc",
+-    "crash_switches.h",
+-    "crashpad.cc",
+-    "crashpad.h",
+-  ]
+-
+-  if (is_castos) {
+-    sources += [
+-      "breakpad_linux.cc",
+-      "breakpad_linux.h",
+-      "breakpad_linux_impl.cc",
+-      "breakpad_linux_impl.h",
+-    ]
++if (is_cerulia) {
++  # Native Cerulia has no Crashpad handler or remote process inspection.
++  # Preserve the client interface and common crash switches.
++  source_set("app") {
++    public_deps = [ ":lib" ]
++    sources = [ "crash_switches.cc", "crash_switches.h" ]
++    deps = [ "//base" ]
+   }
++} else {
++  static_library("app") {
++    sources = [
++      "client_upload_info.cc",
++      "client_upload_info.h",
++      "crash_export_thunks.h",
++      "crash_switches.cc",
++      "crash_switches.h",
++      "crashpad.cc",
++      "crashpad.h",
++    ]
+
+-  defines = [ "CRASH_IMPLEMENTATION" ]
++    if (is_castos) {
++      sources += [
++        "breakpad_linux.cc",
++        "breakpad_linux.h",
++        "breakpad_linux_impl.cc",
++        "breakpad_linux_impl.h",
++      ]
++    }
+
+-  public_deps = [ ":lib" ]
+-  deps = [
+-    "//base",
+-    "//build:branding_buildflags",
+-    "//build:chromeos_buildflags",
+-    "//components/crash/core/common:crash_key",
+-    "//components/crash/core/common:shared_memory_user_stream",
+-    "//content/public/common:content_descriptors",
+-    "//third_party/crashpad/crashpad/client",
+-    "//third_party/crashpad/crashpad/handler:common",
+-    "//third_party/crashpad/crashpad/minidump",
+-    "//third_party/crashpad/crashpad/util",
+-  ]
++    defines = [ "CRASH_IMPLEMENTATION" ]
+
+-  if (is_linux || is_chromeos) {
+-    sources += [ "crashpad_linux.cc" ]
+-    data_deps = [ ":chrome_crashpad_handler" ]
+-  }
++    public_deps = [ ":lib" ]
++    deps = [
++      "//base",
++      "//build:branding_buildflags",
++      "//build:chromeos_buildflags",
++      "//components/crash/core/common:crash_key",
++      "//components/crash/core/common:shared_memory_user_stream",
++      "//content/public/common:content_descriptors",
++      "//third_party/crashpad/crashpad/client",
++      "//third_party/crashpad/crashpad/handler:common",
++      "//third_party/crashpad/crashpad/minidump",
++      "//third_party/crashpad/crashpad/util",
++    ]
+
+-  if (is_ios) {
+-    deps -= [ "//content/public/common:content_descriptors" ]
+-    public_deps += [ "//third_party/crashpad/crashpad/client" ]
+-  }
++    if (is_linux || is_chromeos) {
++      sources += [ "crashpad_linux.cc" ]
++      data_deps = [ ":chrome_crashpad_handler" ]
++    }
+
+-  if (is_android) {
+-    sources += [ "crashpad_android.cc" ]
+-    deps += [
+-      ":crashpad_handler_main",
+-      "//components/crash/android:package_paths_jni",
+-      "//third_party/crashpad/crashpad/handler",
+-      "//third_party/crashpad/crashpad/snapshot",
+-    ]
+-    libs = [ "log" ]
+-  }
++    if (is_ios) {
++      deps -= [ "//content/public/common:content_descriptors" ]
++      public_deps += [ "//third_party/crashpad/crashpad/client" ]
++    }
+
+-  if (is_win || is_linux || is_chromeos || is_android || is_mac) {
+-    deps += [ ":shared_memory_user_stream_args" ]
+-  }
++    if (is_android) {
++      sources += [ "crashpad_android.cc" ]
++      deps += [
++        ":crashpad_handler_main",
++        "//components/crash/android:package_paths_jni",
++        "//third_party/crashpad/crashpad/handler",
++        "//third_party/crashpad/crashpad/snapshot",
++      ]
++      libs = [ "log" ]
++    }
+
+-  if (is_android || is_linux || is_chromeos) {
+-    deps += [
+-      "//base:base_static",
+-      "//components/crash/core/common",
+-      "//sandbox",
+-    ]
+-  }
++    if (is_win || is_linux || is_chromeos || is_android || is_mac) {
++      deps += [ ":shared_memory_user_stream_args" ]
++    }
+
+-  if (is_castos) {
+-    deps += [ "//third_party/breakpad:client" ]
+-  }
++    if (is_android || is_linux || is_chromeos) {
++      deps += [
++        "//base:base_static",
++        "//components/crash/core/common",
++        "//sandbox",
++      ]
++    }
+
+-  if (is_win) {
+-    sources += [ "crashpad_win.cc" ]
++    if (is_castos) {
++      deps += [ "//third_party/breakpad:client" ]
++    }
+
+-    deps += [
+-      "//components/app_launch_prefetch",
+-      "//third_party/crashpad/crashpad/handler",
+-    ]
+-  }
++    if (is_win) {
++      sources += [ "crashpad_win.cc" ]
+
+-  if (is_mac) {
+-    sources += [ "crashpad_mac.mm" ]
+-    deps += [
+-      "//third_party/crashpad/crashpad/minidump",
+-      "//third_party/crashpad/crashpad/snapshot",
+-    ]
+-  }
++      deps += [
++        "//components/app_launch_prefetch",
++        "//third_party/crashpad/crashpad/handler",
++      ]
++    }
+
+-  if (is_ios) {
+-    sources += [ "crashpad_ios.mm" ]
+-    deps += [ "//third_party/crashpad/crashpad/minidump" ]
++    if (is_mac) {
++      sources += [ "crashpad_mac.mm" ]
++      deps += [
++        "//third_party/crashpad/crashpad/minidump",
++        "//third_party/crashpad/crashpad/snapshot",
++      ]
++    }
++
++    if (is_ios) {
++      sources += [ "crashpad_ios.mm" ]
++      deps += [ "//third_party/crashpad/crashpad/minidump" ]
++    }
+   }
+ }
+
 diff --git a/components/crash/core/common/BUILD.gn b/components/crash/core/common/BUILD.gn
 index b37c3b4..97c4fdd 100644
 --- a/components/crash/core/common/BUILD.gn
@@ -3143,6 +5456,28 @@ index b37c3b4..97c4fdd 100644
  }
  
  group("common") {
+diff --git a/components/embedder_support/user_agent_utils.cc b/components/embedder_support/user_agent_utils.cc
+index afd1e4c..36533e7 100644
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -267,6 +267,8 @@ std::string GetUserAgentPlatform() {
+   return "X11; ";  // strange, but that's what Firefox uses
+ #elif BUILDFLAG(IS_ANDROID)
+   return "Linux; ";
++#elif BUILDFLAG(IS_CERULIA)
++  return "";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "";
+ #elif BUILDFLAG(IS_IOS)
+@@ -303,6 +305,8 @@ std::string GetUnifiedPlatform() {
+   return "Windows NT 10.0; Win64; x64";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "Fuchsia";
++#elif BUILDFLAG(IS_CERULIA)
++  return "Cerulia";
+ #elif BUILDFLAG(IS_LINUX)
+   return "X11; Linux x86_64";
+ #elif BUILDFLAG(IS_IOS)
 diff --git a/components/enterprise/buildflags/buildflags.gni b/components/enterprise/buildflags/buildflags.gni
 index dbdd8b2..cd766ad 100644
 --- a/components/enterprise/buildflags/buildflags.gni
@@ -3182,6 +5517,91 @@ index dbdd8b2..cd766ad 100644
  
    # Indicates support for external CDP process attribution in enterprise
    # security event reporting.
+diff --git a/components/error_page/common/localized_error.cc b/components/error_page/common/localized_error.cc
+index a5240f2..c0b4209 100644
+--- a/components/error_page/common/localized_error.cc
++++ b/components/error_page/common/localized_error.cc
+@@ -891,7 +891,7 @@ void AddSuggestionsDetails(int error_code,
+   }
+
+   // TODO(crbug.com/40199702): Provide meaningful strings for Fuchsia.
+-#if !BUILDFLAG(IS_FUCHSIA)
++#if !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_CERULIA)
+   if (suggestions & SUGGEST_PROXY_CONFIG) {
+     // Custom body string.
+     std::u16string inner =
+diff --git a/components/feature_engagement/public/event_constants.cc b/components/feature_engagement/public/event_constants.cc
+index 8295721..6d1d116 100644
+--- a/components/feature_engagement/public/event_constants.cc
++++ b/components/feature_engagement/public/event_constants.cc
+@@ -11,7 +11,7 @@ namespace feature_engagement {
+ namespace events {
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CERULIA)
+ const char kNewTabOpened[] = "new_tab_opened";
+ const char kSixthTabOpened[] = "sixth_tab_opened";
+ const char kReadingListItemAdded[] = "reading_list_item_added";
+diff --git a/components/feature_engagement/public/event_constants.h b/components/feature_engagement/public/event_constants.h
+index 7e5cb53..9914624 100644
+--- a/components/feature_engagement/public/event_constants.h
++++ b/components/feature_engagement/public/event_constants.h
+@@ -14,7 +14,7 @@ namespace events {
+
+ // Desktop
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CERULIA)
+ // The user has explicitly opened a new tab via an entry point from inside of
+ // Chrome.
+ extern const char kNewTabOpened[];
+diff --git a/components/feature_engagement/public/feature_constants.cc b/components/feature_engagement/public/feature_constants.cc
+index b9ab05e..48c2e54 100644
+--- a/components/feature_engagement/public/feature_constants.cc
++++ b/components/feature_engagement/public/feature_constants.cc
+@@ -35,7 +35,7 @@ bool IsOnDeviceStorageEnabled() {
+ }
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CERULIA)
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ BASE_FEATURE(kEsbDownloadRowPromoFeature,
+              "EsbDownloadRowPromo",
+@@ -1049,7 +1049,8 @@ BASE_FEATURE(kIPHiOSActiveDaysTrackingFeature,
+ #endif  // BUILDFLAG(IS_IOS)
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kIPHAutofillBnplAffirmOrZipSuggestionFeature,
+              "IPH_AutofillBnplAffirmOrZipSuggestion",
+              base::FEATURE_ENABLED_BY_DEFAULT);
+diff --git a/components/feature_engagement/public/feature_constants.h b/components/feature_engagement/public/feature_constants.h
+index ea650fc..8cc0ba1 100644
+--- a/components/feature_engagement/public/feature_constants.h
++++ b/components/feature_engagement/public/feature_constants.h
+@@ -34,7 +34,7 @@ FEATURE_CONSTANTS_DECLARE_FEATURE(kIPHDemoMode);
+ FEATURE_CONSTANTS_DECLARE_FEATURE(kIPHDummyFeature);
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CERULIA)
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+ FEATURE_CONSTANTS_DECLARE_FEATURE(kEsbDownloadRowPromoFeature);
+ #endif
+@@ -474,7 +474,8 @@ FEATURE_CONSTANTS_DECLARE_FEATURE(kIPHiOSActiveDaysTrackingFeature);
+ #endif  // BUILDFLAG(IS_IOS)
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_APPLE) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_CERULIA)
+ FEATURE_CONSTANTS_DECLARE_FEATURE(kIPHAutofillBnplAffirmOrZipSuggestionFeature);
+ FEATURE_CONSTANTS_DECLARE_FEATURE(
+     kIPHAutofillBnplAffirmZipOrKlarnaSuggestionFeature);
 diff --git a/components/on_device_translation/buildflags/features.gni b/components/on_device_translation/buildflags/features.gni
 index ce4ecff..4e00d43 100644
 --- a/components/on_device_translation/buildflags/features.gni
@@ -3193,8 +5613,57 @@ index ce4ecff..4e00d43 100644
 -  enable_on_device_translation = is_mac || is_win || is_linux || is_chromeos
 +  enable_on_device_translation = is_cerulia || is_mac || is_win || is_linux || is_chromeos
  }
+diff --git a/components/password_manager/core/browser/password_manager_client.h b/components/password_manager/core/browser/password_manager_client.h
+index e8cbf96..26b6bc4 100644
+--- a/components/password_manager/core/browser/password_manager_client.h
++++ b/components/password_manager/core/browser/password_manager_client.h
+@@ -610,7 +610,7 @@ class PasswordManagerClient {
+   virtual void TriggerSignIn(signin_metrics::AccessPoint access_point) const;
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+   // Shows the bubble with the details of the `form`.
+   virtual void OpenPasswordDetailsBubble(
+       const password_manager::PasswordForm& form) = 0;
+diff --git a/components/password_manager_strings.grdp b/components/password_manager_strings.grdp
+index e349a5c..fd2fca2 100644
+--- a/components/password_manager_strings.grdp
++++ b/components/password_manager_strings.grdp
+@@ -140,7 +140,7 @@
+       Use a passkey
+     </message>
+   </if>
+-  <if expr="is_chromeos">
++  <if expr="is_chromeos or os == 'cerulia'">
+     <message name="IDS_PASSWORD_MANAGER_FILLING_REAUTH" desc="Text appears in the password autofill reauthentication popup, asking user to authenticate using biometric before filling.">
+       Chrome browser is trying to fill your password on <ph name="APP_NAME">$1<ex>google.com</ex></ph>.
+     </message>
+diff --git a/components/policy/core/common/cloud/cloud_policy_util.cc b/components/policy/core/common/cloud/cloud_policy_util.cc
+index 28f578f..7a83726 100644
+--- a/components/policy/core/common/cloud/cloud_policy_util.cc
++++ b/components/policy/core/common/cloud/cloud_policy_util.cc
+@@ -183,6 +183,9 @@ std::string GetMachineName() {
+   // Fall back to the hardware model (`Build.MODEL`) when the user-configured
+   // device name (`Settings.Global.DEVICE_NAME`) is unset or inaccessible.
+   return base::android::android_info::model();
++#elif BUILDFLAG(IS_CERULIA)
++  // The guest does not expose a configured machine name.
++  return std::string();
+ #elif BUILDFLAG(IS_CHROMEOS)
+   NOTREACHED();
+ #else
+@@ -192,7 +195,7 @@ std::string GetMachineName() {
+
+ std::string GetOSVersion() {
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_APPLE) || \
+-    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CERULIA)
+   return base::SysInfo::OperatingSystemVersion();
+ #elif BUILDFLAG(IS_WIN)
+   base::win::OSInfo::VersionNumber version_number =
 diff --git a/components/policy/tools/generate_policy_source.py b/components/policy/tools/generate_policy_source.py
-index bae3831..b6b2a5f 100644
+index bae3831..ab59c5d 100644
 --- a/components/policy/tools/generate_policy_source.py
 +++ b/components/policy/tools/generate_policy_source.py
 @@ -38,7 +38,7 @@ PLATFORM_STRINGS = {
@@ -3206,6 +5675,24 @@ index bae3831..b6b2a5f 100644
    'chrome.win7': ['win'],
  }
 
+@@ -79,7 +79,16 @@ class PolicyDetails:
+     string that is defined in build config.'''
+     if platform not in PLATFORM_STRINGS:
+       raise RuntimeError('Platform "%s" is not supported' % platform)
+-    return PLATFORM_STRINGS[platform]
++    platforms = PLATFORM_STRINGS[platform]
++    # Only select desktop policies whose handlers are built on Cerulia.
++    desktop_policies = {
++        'AutoplayAllowed', 'TranslatorAPIAllowed', 'GeminiSettings',
++        'GeminiChromeFileUploadSettings', 'NtlmV2Enabled', 'FullscreenAllowed',
++        'ProvisionManagedClientCertificateForUser',
++    }
++    if platform in ('chrome.win', 'chrome.linux') and self.name in desktop_policies:
++      return platforms + ['cerulia']
++    return platforms
+
+   def __init__(self, policy, chrome_major_version, target_platform, valid_tags):
+     self.id = policy['id']
 diff --git a/components/record_replay/content/renderer/BUILD.gn b/components/record_replay/content/renderer/BUILD.gn
 index d0912e6..8cbe82a 100644
 --- a/components/record_replay/content/renderer/BUILD.gn
@@ -3233,6 +5720,19 @@ index 960ff8c..ae96a3d 100644
      target_arch = "linux"
    } else {
      # This will cause the script to fail.
+diff --git a/components/security_interstitials/content/utils.cc b/components/security_interstitials/content/utils.cc
+index cfca933..37d5346 100644
+--- a/components/security_interstitials/content/utils.cc
++++ b/components/security_interstitials/content/utils.cc
+@@ -122,7 +122,7 @@ void LaunchDateAndTimeSettings() {
+   options.wait = false;
+   base::LaunchProcess(command, options);
+
+-#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS)
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_IOS) || BUILDFLAG(IS_CERULIA)
+   // TODO(crbug.com/40191566): Send to the platform settings.
+   // The iOS Blink port also need to send the platform settings.
+   NOTIMPLEMENTED_LOG_ONCE();
 diff --git a/components/signin/features.gni b/components/signin/features.gni
 index cbd5ae2..d20b759 100644
 --- a/components/signin/features.gni
@@ -3246,6 +5746,288 @@ index cbd5ae2..d20b759 100644
  
  # Mirror is enabled and other account consistency mechanisms are not available.
  enable_mirror = is_android || is_chromeos || is_ios
+diff --git a/components/signin/public/base/signin_switches.cc b/components/signin/public/base/signin_switches.cc
+index 28ba1f1..e922520 100644
+--- a/components/signin/public/base/signin_switches.cc
++++ b/components/signin/public/base/signin_switches.cc
+@@ -203,7 +203,8 @@ const base::FeatureParam<std::string> kCrossDeviceSigninUrl{
+ BASE_FEATURE(kCrossDeviceSigninDismissModals, base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_IOS)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kCrossDeviceSigninFromDesktop, base::FEATURE_ENABLED_BY_DEFAULT);
+ const base::FeatureParam<std::string> kCrossDeviceSigninFromDesktopUrl{
+     &kCrossDeviceSigninFromDesktop, "url",
+@@ -241,7 +242,7 @@ BASE_FEATURE(kDisableAddAccountWhenRestricted,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_ANDROID)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kDisableFirstRunAnimationsForTesting,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+@@ -642,7 +643,7 @@ const base::FeatureParam<base::TimeDelta>
+         base::Hours(8)};
+ #endif
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kEnterpriseSigninDialogsRefresh,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ bool IsEnterpriseSigninDialogsRefreshEnabled(
+@@ -665,7 +666,7 @@ BASE_FEATURE(kFetchAccountCapabilitiesOnRestart,
+ #endif
+ );
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ #if BUILDFLAG(IS_WIN)
+ BASE_FEATURE(kFirstRunDesktopChoiceScreenRefresh,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+@@ -675,7 +676,7 @@ BASE_FEATURE(kFirstRunDesktopChoiceScreenRefresh,
+ #endif
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ #if BUILDFLAG(IS_WIN)
+ BASE_FEATURE(kFirstRunDesktopRefresh, base::FEATURE_ENABLED_BY_DEFAULT);
+ #else
+@@ -690,11 +691,11 @@ bool IsFirstRunDesktopRefreshEnabled(bool is_in_search_engine_choice_region) {
+ }
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kFirstRunDesktopRefreshSurvey, base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kFirstRunDesktopRevamp, base::FEATURE_DISABLED_BY_DEFAULT);
+ bool IsFirstRunDesktopRevampEnabled(bool is_in_search_engine_choice_region) {
+   return IsFirstRunDesktopRefreshEnabled(is_in_search_engine_choice_region) &&
+@@ -702,16 +703,16 @@ bool IsFirstRunDesktopRevampEnabled(bool is_in_search_engine_choice_region) {
+ }
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kFirstRunDesktopRevampNoFeatureShowcaseSurvey,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kFirstRunDesktopRevampSound, base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kFirstRunDesktopRevampSurvey, base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+@@ -799,7 +800,7 @@ BASE_FEATURE(kOpenSystemAccountSettingsDirectly,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_ANDROID)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kPreFirstRunDesktopRefresh, base::FEATURE_DISABLED_BY_DEFAULT);
+ bool IsPreFirstRunDesktopRefreshEnabled() {
+   return base::FeatureList::IsEnabled(kFirstRunDesktopRefresh) &&
+@@ -809,17 +810,17 @@ bool IsPreFirstRunDesktopRefreshEnabled() {
+ }
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kPreFirstRunDesktopRefreshNoFeatureShowcaseSurvey,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kPreFirstRunDesktopRefreshSurvey,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kProfileCreationDeclineSigninCTAExperiment,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+@@ -874,7 +875,8 @@ BASE_FEATURE(kSigninButtonProfileMenuRefinements,
+ BASE_FEATURE(kSigninInterceptGraphicUpdate, base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kSignInPromoMaterialNextUI, base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+@@ -923,7 +925,7 @@ BASE_FEATURE(kStableDeviceId, base::FEATURE_DISABLED_BY_DEFAULT);
+ BASE_FEATURE(kSupportAddSessionEmailPrefill, base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // Kill switch for displaying sign-in errors in the profile picker.
+ BASE_FEATURE(kSupportErrorsInProfilePicker, base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+diff --git a/components/signin/public/base/signin_switches.h b/components/signin/public/base/signin_switches.h
+index 97c4d4d..c8b633a 100644
+--- a/components/signin/public/base/signin_switches.h
++++ b/components/signin/public/base/signin_switches.h
+@@ -204,7 +204,8 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kCrossDeviceSigninDismissModals);
+ #endif  // BUILDFLAG(IS_IOS)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_CERULIA)
+ // Feature flag to enable cross-device sign-in promo.
+ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kCrossDeviceSigninFromDesktop);
+@@ -272,7 +273,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kDisableAddAccountWhenRestricted);
+ #endif  // BUILDFLAG(IS_ANDROID)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // Controls whether the First Run animations are disabled or not. If the feature
+ // is enabled, animations in the First Run are disabled, otherwise they're
+ // enabled. It should be only used for the testing purposes (e.g. pixel tests)
+@@ -550,7 +551,7 @@ extern const base::FeatureParam<base::TimeDelta>
+     kPolicyDisclaimerRegistrationRetryDelay;
+ #endif
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // This feature controls showing the visually refreshed enterprise signin
+ // dialogs, i.e. all the screens served by `ManagedUserProfileNoticeUI`
+ // (enterprise profile welcome/creation, OIDC and the device signals
+@@ -587,7 +588,7 @@ BASE_DECLARE_FEATURE(kExtensionWebAuthFlowInitiatorOrigin);
+ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kFetchAccountCapabilitiesOnRestart);
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // This feature controls running visually refreshed first run and profile
+ // creation flows, including the choice screen, for users in search engine
+ // choice screen regions. This feature is no-op if `kFirstRunDesktopRefresh` is
+@@ -600,7 +601,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kFirstRunDesktopChoiceScreenRefresh);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // This feature controls running visually refreshed first run and profile
+ // creation flows for users outside of the search engine choice regions. To
+ // enable the refresh in search engine choice screen regions,
+@@ -618,7 +619,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ bool IsFirstRunDesktopRefreshEnabled(bool is_in_search_engine_choice_region);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // A HaTS survey flag for the survey to gather user feedback after the changes
+ // introduced with `kFirstRunDesktopRefresh`.
+ //
+@@ -628,7 +629,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kFirstRunDesktopRefreshSurvey);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // It enables the first run revamp (introduce new UIs and additional effects).
+ // This feature is no-op if `kFirstRunDesktopRefresh` is disabled.
+ //
+@@ -644,7 +645,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ bool IsFirstRunDesktopRevampEnabled(bool is_in_search_engine_choice_region);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // A HaTS survey flag for the survey to gather user feedback after the changes
+ // introduced with `kFirstRunDesktopRevamp` for users who are not eligible for
+ // the Feature Showcase.
+@@ -655,14 +656,14 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kFirstRunDesktopRevampNoFeatureShowcaseSurvey);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // Killswitch for the sound experience in the first run desktop revamp.
+ // This feature is no-op if `kFirstRunDesktopRevamp` is disabled.
+ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kFirstRunDesktopRevampSound);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // A HaTS survey flag for the survey to gather user feedback after the changes
+ // introduced with `kFirstRunDesktopRevamp` for users who are eligible for the
+ // Feature Showcase.
+@@ -778,7 +779,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kOpenSystemAccountSettingsDirectly);
+ #endif  // BUILDFLAG(IS_ANDROID)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // It enables the pre first run desktop refresh (changes to the onboarding flow
+ // prior to the core first run).
+ //
+@@ -797,7 +798,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ bool IsPreFirstRunDesktopRefreshEnabled();
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // A HaTS survey flag for the survey to gather user feedback after the changes
+ // introduced with `kPreFirstRunDesktopRefresh` for users who are not eligible
+ // for the Feature Showcase.
+@@ -808,7 +809,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kPreFirstRunDesktopRefreshNoFeatureShowcaseSurvey);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // A HaTS survey flag for the survey to gather user feedback after the changes
+ // introduced with `kPreFirstRunDesktopRefresh` for users who are eligible for
+ // the Feature Showcase.
+@@ -819,7 +820,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kPreFirstRunDesktopRefreshSurvey);
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // Experimenting with changing the secondary CTA for FRE and new profile
+ // creation.
+ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+@@ -904,7 +905,8 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kSigninInterceptGraphicUpdate);
+ #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_CERULIA)
+ // Uses the Material Next theme for the signin promo.
+ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kSignInPromoMaterialNextUI);
+@@ -947,7 +949,7 @@ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kSupportAddSessionEmailPrefill);
+ #endif
+
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+ // Kill switch for displaying sign-in errors in the profile picker.
+ COMPONENT_EXPORT(SIGNIN_SWITCHES)
+ BASE_DECLARE_FEATURE(kSupportErrorsInProfilePicker);
 diff --git a/components/supervised_user/buildflags.gni b/components/supervised_user/buildflags.gni
 index 7bb1f57..879e681 100644
 --- a/components/supervised_user/buildflags.gni
@@ -3257,6 +6039,91 @@ index 7bb1f57..879e681 100644
 -      is_android || is_chromeos || is_ios || is_linux || is_mac || is_win
 +      is_android || is_cerulia || is_chromeos || is_ios || is_linux || is_mac || is_win
  }
+diff --git a/components/supervised_user/core/common/features.cc b/components/supervised_user/core/common/features.cc
+index 78fa930..10bf438 100644
+--- a/components/supervised_user/core/common/features.cc
++++ b/components/supervised_user/core/common/features.cc
+@@ -30,7 +30,7 @@ BASE_FEATURE(kAllowSubframeLocalWebApprovals,
+ #endif
+
+ #if BUILDFLAG(IS_IOS) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_WIN)
++    BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CERULIA)
+ const int kLocalWebApprovalBottomSheetLoadTimeoutDefaultValueMs = 5000;
+
+ const base::FeatureParam<int> kLocalWebApprovalBottomSheetLoadTimeoutMs{
+@@ -71,7 +71,7 @@ BASE_FEATURE(kSupervisedUserVerificationPageOnAndroid,
+              base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CERULIA)
+ BASE_FEATURE(kEnableSupervisedUserVersionSignOutDialog,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif
+diff --git a/components/supervised_user/core/common/features.h b/components/supervised_user/core/common/features.h
+index 7f82757..ddcbd37 100644
+--- a/components/supervised_user/core/common/features.h
++++ b/components/supervised_user/core/common/features.h
+@@ -20,7 +20,7 @@ BASE_DECLARE_FEATURE(kLocalWebApprovals);
+ BASE_DECLARE_FEATURE(kAllowSubframeLocalWebApprovals);
+
+ #if BUILDFLAG(IS_IOS) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_WIN)
++    BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CERULIA)
+ extern const base::FeatureParam<int> kLocalWebApprovalBottomSheetLoadTimeoutMs;
+ #endif  // BUILDFLAG(IS_IOS) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+         // BUILDFLAG(IS_WIN)
+@@ -31,7 +31,7 @@ extern const base::FeatureParam<int> kLocalWebApprovalBottomSheetLoadTimeoutMs;
+ BASE_DECLARE_FEATURE(kSupervisedUserVerificationPageOnAndroid);
+ #endif
+
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CERULIA)
+ // Uses supervised user strings on the signout dialog.
+ BASE_DECLARE_FEATURE(kEnableSupervisedUserVersionSignOutDialog);
+ #endif
+diff --git a/components/sync_device_info/local_device_info_util.cc b/components/sync_device_info/local_device_info_util.cc
+index f57a6f5..c345e02 100644
+--- a/components/sync_device_info/local_device_info_util.cc
++++ b/components/sync_device_info/local_device_info_util.cc
+@@ -126,6 +126,8 @@ DeviceInfo::OsType GetLocalDeviceOSType() {
+   return DeviceInfo::OsType::kWindows;
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return DeviceInfo::OsType::kFuchsia;
++#elif BUILDFLAG(IS_CERULIA)
++  return DeviceInfo::OsType::kUnknown;
+ #else
+ #error Please handle your new device OS here.
+ #endif
+diff --git a/components/trusted_vault/trusted_vault_connection_impl.cc b/components/trusted_vault/trusted_vault_connection_impl.cc
+index 1591035..ac43590 100644
+--- a/components/trusted_vault/trusted_vault_connection_impl.cc
++++ b/components/trusted_vault/trusted_vault_connection_impl.cc
+@@ -124,8 +124,8 @@ GetLocalPhysicalDeviceType() {
+   return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_MAC_OS;
+ #elif BUILDFLAG(IS_WIN)
+   return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_WINDOWS;
+-#elif BUILDFLAG(IS_FUCHSIA)
+-  // Not used in Fuchsia.
++#elif BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CERULIA)
++  // The protocol does not define a Cerulia device type.
+   return trusted_vault_pb::PhysicalDeviceMetadata::DEVICE_TYPE_UNKNOWN;
+ #else
+ #error Please handle your new device OS here.
+diff --git a/components/update_client/update_query_params.cc b/components/update_client/update_query_params.cc
+index b865f09..9909d17 100644
+--- a/components/update_client/update_query_params.cc
++++ b/components/update_client/update_query_params.cc
+@@ -39,6 +39,8 @@ constexpr std::string_view kOs =
+     "fuchsia";
+ #elif BUILDFLAG(IS_OPENBSD)
+     "openbsd";
++#elif BUILDFLAG(IS_CERULIA)
++    "cerulia";
+ #else
+ #error "unknown os"
+ #endif
 diff --git a/components/user_data_importer/utility/BUILD.gn b/components/user_data_importer/utility/BUILD.gn
 index f027c4a..c19a836 100644
 --- a/components/user_data_importer/utility/BUILD.gn
@@ -3370,6 +6237,19 @@ index 9fb1df2..2f42005 100644
    // Default BSD and SOLARIS to Linux to not break those builds, although these
    // platforms are not officially supported by Chrome.
    return Study::PLATFORM_LINUX;
+diff --git a/components/variations/service/variations_service.cc b/components/variations/service/variations_service.cc
+index 3e2f8e8..be190e3 100644
+--- a/components/variations/service/variations_service.cc
++++ b/components/variations/service/variations_service.cc
+@@ -166,6 +166,8 @@ std::string GetPlatformString() {
+                                                   : "android";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "fuchsia";
++#elif BUILDFLAG(IS_CERULIA)
++  return "cerulia";
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_BSD) || BUILDFLAG(IS_SOLARIS)
+   // Default BSD and SOLARIS to Linux to not break those builds, although these
+   // platforms are not officially supported by Chrome.
 diff --git a/components/webapps/isolated_web_apps/BUILD.gn b/components/webapps/isolated_web_apps/BUILD.gn
 index 5a05384..b79fd44 100644
 --- a/components/webapps/isolated_web_apps/BUILD.gn
@@ -3396,6 +6276,199 @@ index 42ff3be..b13bde2 100644
         "components/webapps/isolated_web_apps are no-op on Android or iOS.")
  
  source_set("test_support") {
+diff --git a/components/webui/flags/flags_state.cc b/components/webui/flags/flags_state.cc
+index 2f621e7..f9e5bb9 100644
+--- a/components/webui/flags/flags_state.cc
++++ b/components/webui/flags/flags_state.cc
+@@ -796,6 +796,9 @@ unsigned short FlagsState::GetCurrentPlatform() {
+   return kOsAndroid;
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return kOsFuchsia;
++#elif BUILDFLAG(IS_CERULIA)
++  // No Cerulia-specific flags are registered yet.
++  return 0;
+ #else
+ #error Unknown platform
+ #endif
+diff --git a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+index 8f524b5..00bcf07 100644
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+@@ -313,7 +313,15 @@ void MediaDevicesDispatcherHost::SetCaptureHandleConfig(
+           render_frame_host_id_, std::move(config)));
+ }
+
+-#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
++#if BUILDFLAG(IS_CERULIA) && !BUILDFLAG(ENABLE_SCREEN_CAPTURE)
++void MediaDevicesDispatcherHost::CloseFocusWindowOfOpportunity(
++    const std::string&) {}
++void MediaDevicesDispatcherHost::ProduceSubCaptureTargetId(
++    media::mojom::SubCaptureTargetType,
++    ProduceSubCaptureTargetIdCallback callback) {
++  std::move(callback).Run(std::string());
++}
++#elif BUILDFLAG(ENABLE_SCREEN_CAPTURE)
+ void MediaDevicesDispatcherHost::CloseFocusWindowOfOpportunity(
+     const std::string& label) {
+   media_stream_manager_->SetCapturedDisplaySurfaceFocus(
+diff --git a/content/browser/renderer_host/media/media_devices_dispatcher_host.h b/content/browser/renderer_host/media/media_devices_dispatcher_host.h
+index 0e75d66..8db48ff 100644
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.h
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.h
+@@ -84,7 +84,7 @@ class CONTENT_EXPORT MediaDevicesDispatcherHost
+   void SetCaptureHandleConfig(
+       blink::mojom::CaptureHandleConfigPtr config) override;
+
+-#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
++#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) || BUILDFLAG(IS_CERULIA)
+   void CloseFocusWindowOfOpportunity(const std::string& label) override;
+   void ProduceSubCaptureTargetId(
+       media::mojom::SubCaptureTargetType type,
+diff --git a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
+index 3b8d4d8..632b7f7 100644
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
+@@ -634,10 +634,12 @@ void MediaStreamDispatcherHost::FocusCapturedSurface(const std::string& label,
+                                                      bool focus) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
+
++#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
+   media_stream_manager_->SetCapturedDisplaySurfaceFocus(
+       label, focus,
+       /*is_from_microtask=*/false,
+       /*is_from_timer=*/false);
++#endif
+ }
+
+
+@@ -693,7 +695,14 @@ void MediaStreamDispatcherHost::RequestCapturedSurfaceControlPermission(
+ }
+ #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+
+-#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
++#if BUILDFLAG(IS_CERULIA) && !BUILDFLAG(ENABLE_SCREEN_CAPTURE)
++void MediaStreamDispatcherHost::ApplySubCaptureTarget(
++    const base::UnguessableToken&, media::mojom::SubCaptureTargetType,
++    const base::Token&, uint32_t, ApplySubCaptureTargetCallback callback) {
++  std::move(callback).Run(
++      media::mojom::ApplySubCaptureTargetResult::kInvalidTarget);
++}
++#elif BUILDFLAG(ENABLE_SCREEN_CAPTURE)
+ void MediaStreamDispatcherHost::ApplySubCaptureTarget(
+     const base::UnguessableToken& device_id,
+     media::mojom::SubCaptureTargetType type,
+diff --git a/content/browser/renderer_host/media/media_stream_dispatcher_host.h b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
+index fd4b343..2823490 100644
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.h
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
+@@ -153,7 +153,7 @@ class CONTENT_EXPORT MediaStreamDispatcherHost
+       RequestCapturedSurfaceControlPermissionCallback callback) override;
+ #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
+
+-#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
++#if BUILDFLAG(ENABLE_SCREEN_CAPTURE) || BUILDFLAG(IS_CERULIA)
+   void ApplySubCaptureTarget(const base::UnguessableToken& session_id,
+                              media::mojom::SubCaptureTargetType type,
+                              const base::Token& sub_capture_target,
+diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
+index bc2fa36..cc76894 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -3142,7 +3142,7 @@ void MediaStreamManager::PanTiltZoomPermissionChecked(
+     return;
+   }
+
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_IOS)
++#if BUILDFLAG(ENABLE_SCREEN_CAPTURE)
+   // 1. Only the first call to SetCapturedDisplaySurfaceFocus() has an
+   //    effect, so a direct call to SetCapturedDisplaySurfaceFocus()
+   //    before the scheduled task is executed would render the scheduled
+diff --git a/content/browser/security/cpsp/child_process_security_policy_impl.rs b/content/browser/security/cpsp/child_process_security_policy_impl.rs
+index 08b8f6c..07cd07f 100644
+--- a/content/browser/security/cpsp/child_process_security_policy_impl.rs
++++ b/content/browser/security/cpsp/child_process_security_policy_impl.rs
+@@ -690,9 +690,9 @@ fn revoke_file_for_browser_upload(owner_token: UnguessableToken) {
+
+ fn can_read_file_for_browser_upload(file: &FilePath) -> bool {
+     let cpsp = ChildProcessSecurityPolicyImpl::get_locked_instance();
+-    #[cfg(unix)]
++    #[cfg(any(unix, target_os = "cerulia"))]
+     {
+-        // On Unix, `as_path()` provides a zero-copy `&Path` reference to the
++        // On byte-path platforms, `as_path()` provides a zero-copy `&Path` reference to the
+         // underlying bytes in `FilePath`, avoiding a heap allocation.
+         cpsp.browser_granted_files.contains_key(file.as_path())
+     }
+diff --git a/content/browser/video_capture_service_impl.cc b/content/browser/video_capture_service_impl.cc
+index 2aad8b4..3181bc6 100644
+--- a/content/browser/video_capture_service_impl.cc
++++ b/content/browser/video_capture_service_impl.cc
+@@ -75,8 +75,11 @@ video_capture::mojom::VideoCaptureService* g_service_override = nullptr;
+ // implementation. This is fragile and drops subsequent receivers if called
+ // multiple times. These should be merged into a single unified manager object.
+ void BindInProcessInstance(
+-    mojo::PendingReceiver<video_capture::mojom::VideoCaptureService> receiver,
+-    scoped_refptr<gpu::GpuChannelHost> gpu_channel_host) {
++    mojo::PendingReceiver<video_capture::mojom::VideoCaptureService> receiver
++#if BUILDFLAG(ENABLE_GPU_CHANNEL_MEDIA_CAPTURE)
++    , scoped_refptr<gpu::GpuChannelHost> gpu_channel_host
++#endif
++    ) {
+   static base::NoDestructor<video_capture::VideoCaptureServiceImpl> service(
+       std::move(receiver), GetUIThreadTaskRunner({}),
+       /*create_system_monitor=*/false);
+@@ -183,10 +186,14 @@ video_capture::mojom::VideoCaptureService& GetVideoCaptureService() {
+             FROM_HERE, base::BindOnce(&BindInProcessInstance,
+                                       std::move(receiver), nullptr));
+       }
+-#else
++#elif BUILDFLAG(ENABLE_GPU_CHANNEL_MEDIA_CAPTURE)
+       dedicated_task_runner->PostTask(
+           FROM_HERE,
+           base::BindOnce(&BindInProcessInstance, std::move(receiver), nullptr));
++#else
++      dedicated_task_runner->PostTask(
++          FROM_HERE,
++          base::BindOnce(&BindInProcessInstance, std::move(receiver)));
+ #endif
+     } else {
+       // Launch in a utility service.
+diff --git a/content/common/BUILD.gn b/content/common/BUILD.gn
+index dcc1217..a31e0a6 100644
+--- a/content/common/BUILD.gn
++++ b/content/common/BUILD.gn
+@@ -396,7 +396,7 @@ source_set("common") {
+     ]
+   }
+
+-  if (is_mac || is_win || is_android || is_fuchsia || is_ios) {
++  if (is_mac || is_win || is_android || is_fuchsia || is_ios || is_cerulia) {
+     sources -= [ "font_list_fontconfig.cc" ]
+   }
+
+@@ -404,8 +404,11 @@ source_set("common") {
+     deps += [ "//media/gpu" ]
+   }
+
+-  if (is_fuchsia) {
++  # Cerulia has no system font catalog yet. Use the generic empty list.
++  if (is_fuchsia || is_cerulia) {
+     sources += [ "font_list_fuchsia.cc" ]
++  }
++  if (is_fuchsia) {
+     deps += [ "//third_party/fuchsia-sdk/sdk/pkg/fdio" ]
+   }
+
+diff --git a/content/public/common/zygote/features.gni b/content/public/common/zygote/features.gni
+index 5f8775d..e0c2da3 100644
+--- a/content/public/common/zygote/features.gni
++++ b/content/public/common/zygote/features.gni
+@@ -2,4 +2,4 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+
+-use_zygote = is_posix && !is_android && !is_apple
++use_zygote = is_posix && !is_android && !is_apple && !is_cerulia
 diff --git a/content/test/BUILD.gn b/content/test/BUILD.gn
 index e8420cf..00e3f70 100644
 --- a/content/test/BUILD.gn
@@ -3409,6 +6482,45 @@ index e8420cf..00e3f70 100644
      data = [
        "$root_out_dir/content_shell.pak",
        "data/",
+diff --git a/device/fido/public/features.cc b/device/fido/public/features.cc
+index 4d3b19f..1eea54a 100644
+--- a/device/fido/public/features.cc
++++ b/device/fido/public/features.cc
+@@ -26,7 +26,7 @@ namespace device {
+ // comment.
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+ // Not yet enabled by default.
+ BASE_FEATURE(kPasskeyUnlockErrorUi, base::FEATURE_DISABLED_BY_DEFAULT);
+
+diff --git a/device/fido/public/features.h b/device/fido/public/features.h
+index bce51e3..2a9daca 100644
+--- a/device/fido/public/features.h
++++ b/device/fido/public/features.h
+@@ -14,7 +14,7 @@
+ namespace device {
+
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_CHROMEOS)
++    BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_CERULIA)
+ // Allows the passkey unlock error UI to be shown.
+ COMPONENT_EXPORT(FIDO_PUBLIC)
+ BASE_DECLARE_FEATURE(kPasskeyUnlockErrorUi);
+diff --git a/extensions/common/command.cc b/extensions/common/command.cc
+index 1768b63..0c06045 100644
+--- a/extensions/common/command.cc
++++ b/extensions/common/command.cc
+@@ -117,7 +117,7 @@ std::string Command::CommandPlatform() {
+   return ui::kKeybindingPlatformMac;
+ #elif BUILDFLAG(IS_CHROMEOS)
+   return ui::kKeybindingPlatformChromeOs;
+-#elif BUILDFLAG(IS_LINUX)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CERULIA)
+   return ui::kKeybindingPlatformLinux;
+ #elif BUILDFLAG(IS_DESKTOP_ANDROID)
+   // For now, we use linux keybindings on desktop android.
 diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
 index a2d3e0e..0117693 100644
 --- a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
@@ -3438,6 +6550,40 @@ index 4d4ceea..8908fdb 100644
      case gfx::NATIVE_PIXMAP:
        return "platform";
  #endif
+diff --git a/gpu/config/BUILD.gn b/gpu/config/BUILD.gn
+index cf58915..4946588 100644
+--- a/gpu/config/BUILD.gn
++++ b/gpu/config/BUILD.gn
+@@ -203,6 +203,9 @@ component("config") {
+   if (is_linux || is_chromeos) {
+     sources += [ "gpu_info_collector_linux.cc" ]
+   }
++  if (is_cerulia) {
++    sources += [ "gpu_info_collector_cerulia.cc" ]
++  }
+   if (is_linux || is_chromeos || is_apple || is_fuchsia || is_android) {
+     deps += [ "//third_party/angle:angle_gpu_info_util" ]
+   }
+diff --git a/gpu/config/gpu_info_collector_cerulia.cc b/gpu/config/gpu_info_collector_cerulia.cc
+new file mode 100644
+index 0000000..e1d0bf7
+--- /dev/null
++++ b/gpu/config/gpu_info_collector_cerulia.cc
+@@ -0,0 +1,14 @@
++// Cerulia currently composites in software and has no GPU discovery API.
++#include "gpu/config/gpu_info_collector.h"
++
++namespace gpu {
++
++bool CollectBasicGraphicsInfo(GPUInfo*) {
++  return false;
++}
++
++bool CollectContextGraphicsInfo(GPUInfo*) {
++  return false;
++}
++
++}  // namespace gpu
 diff --git a/gpu/config/gpu_test_config.cc b/gpu/config/gpu_test_config.cc
 index 5156741..4556953 100644
 --- a/gpu/config/gpu_test_config.cc
@@ -3471,6 +6617,19 @@ index 260d5ff..9307d38 100644
      // If we run out of bits, please retire older OS versions, like WinXP,
      // MacLion, etc., for which we no longer have bots.
    };
+diff --git a/gpu/ipc/service/BUILD.gn b/gpu/ipc/service/BUILD.gn
+index a283079..a3cfc62 100644
+--- a/gpu/ipc/service/BUILD.gn
++++ b/gpu/ipc/service/BUILD.gn
+@@ -160,7 +160,7 @@ component("service") {
+       "gpu_init_ozone.h",
+     ]
+   }
+-  if (is_fuchsia) {
++  if (is_fuchsia || is_cerulia) {
+     sources += [ "image_transport_surface_fuchsia.cc" ]
+   }
+   if (enable_vulkan) {
 diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
 index 4273f3c..3c44058 100644
 --- a/gpu/ipc/service/gpu_init.cc
@@ -3551,6 +6710,132 @@ index 2be0def..03d26cf 100644
    // Use AGC2 digital and input volume controller.
    // TODO(crbug.com/40872787): Remove `kWebRtcAllowInputVolumeAdjustment` safely
    // and set `input_volume_controller.enabled` true.
+diff --git a/mojo/public/rust/c_mojo_api/BUILD.gn b/mojo/public/rust/c_mojo_api/BUILD.gn
+index d15b5ba..1984da2 100644
+--- a/mojo/public/rust/c_mojo_api/BUILD.gn
++++ b/mojo/public/rust/c_mojo_api/BUILD.gn
+@@ -26,6 +26,9 @@ rust_static_library("c_mojo_api") {
+     "//third_party/rust/static_assertions/v1:lib",
+     "//third_party/rust/strum/v0_28:lib",
+   ]
++  if (is_cerulia) {
++    deps += [ "//base:file" ]
++  }
+   allow_unsafe = true
+ }
+
+diff --git a/mojo/public/rust/c_mojo_api/platform.rs b/mojo/public/rust/c_mojo_api/platform.rs
+index 108b83d..7c5bf2a 100644
+--- a/mojo/public/rust/c_mojo_api/platform.rs
++++ b/mojo/public/rust/c_mojo_api/platform.rs
+@@ -19,6 +19,17 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+ #[cfg(target_family = "windows")]
+ use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle, RawHandle};
+
++#[cfg(target_os = "cerulia")]
++chromium::import! {
++    "//base:file" as base_file;
++}
++
++#[cfg(target_os = "cerulia")]
++pub use base_file::OwnedPlatformFile as OwnedPlatformHandle;
++
++#[cfg(target_os = "cerulia")]
++pub type RawPlatformHandle = i32;
++
+ /// Platform-specific type alias for an owned platform handle.
+ #[cfg(target_family = "unix")]
+ pub type OwnedPlatformHandle = OwnedFd;
+@@ -38,7 +49,7 @@ pub type RawPlatformHandle = RawHandle;
+ // TODO(flowerhack): Should this be guarded by an if-this-then-that in
+ // mojo/public/c/system/platform_handle.h?
+ const MOJO_PLATFORM_HANDLE_TYPE_INVALID: raw_ffi::MojoPlatformHandleType = 0;
+-#[cfg(target_family = "unix")]
++#[cfg(any(target_family = "unix", target_os = "cerulia"))]
+ const MOJO_PLATFORM_HANDLE_TYPE_FILE_DESCRIPTOR: raw_ffi::MojoPlatformHandleType = 1;
+ #[cfg(target_family = "windows")]
+ // MOJO_PLATFORM_HANDLE_TYPE_MARCH_PORT is skipped, as it is deprecated.
+@@ -52,7 +63,7 @@ pub struct PlatformHandle {
+
+ impl PlatformHandle {
+     /// The OS-specific Mojo type constant for this platform handle.
+-    #[cfg(target_family = "unix")]
++    #[cfg(any(target_family = "unix", target_os = "cerulia"))]
+     pub const PLATFORM_HANDLE_TYPE: raw_ffi::MojoPlatformHandleType =
+         MOJO_PLATFORM_HANDLE_TYPE_FILE_DESCRIPTOR;
+     #[cfg(target_family = "windows")]
+@@ -63,6 +74,8 @@ impl PlatformHandle {
+     pub fn as_raw(&self) -> RawPlatformHandle {
+         #[cfg(target_family = "unix")]
+         return self.inner.as_raw_fd();
++        #[cfg(target_os = "cerulia")]
++        return self.inner.as_raw_fd();
+         #[cfg(target_family = "windows")]
+         return self.inner.as_raw_handle();
+     }
+@@ -72,6 +85,8 @@ impl PlatformHandle {
+     pub fn into_raw(self) -> RawPlatformHandle {
+         #[cfg(target_family = "unix")]
+         return self.inner.into_raw_fd();
++        #[cfg(target_os = "cerulia")]
++        return self.inner.into_raw_fd();
+         #[cfg(target_family = "windows")]
+         return self.inner.into_raw_handle();
+     }
+@@ -89,6 +104,12 @@ impl PlatformHandle {
+             // descriptor.
+             Ok(Self { inner: unsafe { OwnedFd::from_raw_fd(raw) } })
+         }
++        #[cfg(target_os = "cerulia")]
++        if raw < 0 {
++            Err(MojoError::InvalidArgument)
++        } else {
++            Ok(Self { inner: unsafe { OwnedPlatformHandle::from_raw_fd(raw) } })
++        }
+         #[cfg(target_family = "windows")]
+         if raw.is_null() || raw as isize == -1 {
+             Err(MojoError::InvalidArgument)
+@@ -106,6 +127,20 @@ impl AsRawFd for PlatformHandle {
+     }
+ }
+
++#[cfg(target_os = "cerulia")]
++impl From<OwnedPlatformHandle> for PlatformHandle {
++    fn from(inner: OwnedPlatformHandle) -> Self {
++        Self { inner }
++    }
++}
++
++#[cfg(target_os = "cerulia")]
++impl From<PlatformHandle> for OwnedPlatformHandle {
++    fn from(handle: PlatformHandle) -> Self {
++        handle.inner
++    }
++}
++
+ #[cfg(target_family = "windows")]
+ impl AsRawHandle for PlatformHandle {
+     fn as_raw_handle(&self) -> RawHandle {
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+index 897a194..9d988c4 100644
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -1828,11 +1828,14 @@ component("net") {
+       "base/network_change_notifier_fuchsia.h",
+       "base/network_interfaces_fuchsia.cc",
+       "base/network_interfaces_fuchsia.h",
+-      "base/platform_mime_util_fuchsia.cc",
+       "cert/test_root_certs_builtin.cc",
+     ]
+   }
+
++  if (is_fuchsia || is_cerulia) {
++    sources += [ "base/platform_mime_util_fuchsia.cc" ]
++  }
++
+   if (enable_unix_sockets) {
+     sources += [
+       "socket/unix_domain_client_socket_posix.cc",
 diff --git a/net/cert/internal/system_trust_store.cc b/net/cert/internal/system_trust_store.cc
 index c32371b..1a2b6a9 100644
 --- a/net/cert/internal/system_trust_store.cc
@@ -3673,19 +6958,106 @@ index 4cb79bd..4ef0e3d 100644
  #else
    return getpeereid(
        socket, &credentials->user_id, &credentials->group_id) == 0;
-diff --git a/services/screen_ai/buildflags/features.gni b/services/screen_ai/buildflags/features.gni
-index 86d9949..eb43e7e 100644
---- a/services/screen_ai/buildflags/features.gni
-+++ b/services/screen_ai/buildflags/features.gni
-@@ -6,7 +6,7 @@ import("//build/config/sanitizers/sanitizers.gni")
- 
+diff --git a/pdf/pdfium/pdfium_page.h b/pdf/pdfium/pdfium_page.h
+index 72f7992..0a810b5 100644
+--- a/pdf/pdfium/pdfium_page.h
++++ b/pdf/pdfium/pdfium_page.h
+@@ -30,9 +30,7 @@
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/rect_f.h"
+
+-#if BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+ #include "third_party/skia/include/core/SkBitmap.h"
+-#endif
+
+ namespace gfx {
+ class Point;
+diff --git a/printing/buildflags/buildflags.gni b/printing/buildflags/buildflags.gni
+index 8194f3f..d49b6e5 100644
+--- a/printing/buildflags/buildflags.gni
++++ b/printing/buildflags/buildflags.gni
+@@ -45,7 +45,7 @@ declare_args() {
+   # Enables out-of-process printing.  Do not have this definition just be
+   # based on `enable_print_preview`; this feature could still be appropriate
+   # for some build configurations which explicitly disable print preview.
+-  enable_oop_printing = enable_printing && !is_android
++  enable_oop_printing = enable_printing && !is_android && !is_cerulia
+ }
+
  declare_args() {
-   # Screen AI service is only supported on desktop platforms.
--  enable_screen_ai_service = is_linux || is_mac || is_chromeos || is_win
-+  enable_screen_ai_service = is_cerulia || is_linux || is_mac || is_chromeos || is_win
- 
-   # Screen AI library is not available for browser tests on ChromeOS. Tast tests
-   # cover library's OCR functionality on ChromeOS.
+diff --git a/services/device/time_zone_monitor/time_zone_monitor.cc b/services/device/time_zone_monitor/time_zone_monitor.cc
+index 5851ef7..576a320 100644
+--- a/services/device/time_zone_monitor/time_zone_monitor.cc
++++ b/services/device/time_zone_monitor/time_zone_monitor.cc
+@@ -7,11 +7,25 @@
+ #include "base/logging.h"
+ #include "base/memory/ptr_util.h"
+ #include "base/trace_event/trace_event.h"
++#include "base/task/sequenced_task_runner.h"
++#include "build/build_config.h"
+ #include "third_party/icu/source/common/unicode/unistr.h"
+ #include "third_party/icu/source/i18n/unicode/timezone.h"
+
+ namespace device {
+
++#if BUILDFLAG(IS_CERULIA)
++std::unique_ptr<TimeZoneMonitor> TimeZoneMonitor::Create(
++    scoped_refptr<base::SequencedTaskRunner>) {
++  // Match the guest libc: UTC is the only system timezone today, so there
++  // are no host file watches or external timezone notifications.
++  auto monitor = base::WrapUnique(new TimeZoneMonitor());
++  monitor->UpdateIcuAndNotifyClients(
++      base::WrapUnique(icu::TimeZone::getGMT()->clone()));
++  return monitor;
++}
++#endif
++
+ TimeZoneMonitor::TimeZoneMonitor()
+     : timezone_(icu::TimeZone::createDefault()) {}
+
+diff --git a/services/screen_ai/proto/BUILD.gn b/services/screen_ai/proto/BUILD.gn
+index cbcb8f0..c0ffb5c 100644
+--- a/services/screen_ai/proto/BUILD.gn
++++ b/services/screen_ai/proto/BUILD.gn
+@@ -5,8 +5,7 @@
+ import("//services/screen_ai/buildflags/features.gni")
+ import("//third_party/protobuf/proto_library.gni")
+
+-assert(enable_screen_ai_service)
+-
++# Data definitions are also used by metrics without launching Screen AI.
+ proto_library("proto") {
+   sources = [
+     "chrome_screen_ai.proto",
+diff --git a/services/screen_ai/public/cpp/BUILD.gn b/services/screen_ai/public/cpp/BUILD.gn
+index db33e1c..e5b4e86 100644
+--- a/services/screen_ai/public/cpp/BUILD.gn
++++ b/services/screen_ai/public/cpp/BUILD.gn
+@@ -2,10 +2,6 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+
+-import("//services/screen_ai/buildflags/features.gni")
+-
+-assert(enable_screen_ai_service)
+-
+ source_set("utilities") {
+   sources = [
+     "utilities.cc",
+diff --git a/services/screen_ai/public/mojom/BUILD.gn b/services/screen_ai/public/mojom/BUILD.gn
+index e2701fd..bbff1d0 100644
+--- a/services/screen_ai/public/mojom/BUILD.gn
++++ b/services/screen_ai/public/mojom/BUILD.gn
+@@ -5,8 +5,7 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//services/screen_ai/buildflags/features.gni")
+
+-assert(enable_screen_ai_service)
+-
++# The renderer uses these data types even without a Screen AI service.
+ mojom("mojom") {
+   sources = [ "screen_ai_service.mojom" ]
+
 diff --git a/skia/BUILD.gn b/skia/BUILD.gn
 index 32d0807..5fa64da 100644
 --- a/skia/BUILD.gn
@@ -3703,6 +7075,43 @@ index 32d0807..5fa64da 100644
    if (use_partition_alloc_as_malloc) {
      defines += [ "SK_USE_PARTITION_ALLOC_AS_MALLOC" ]
    }
+diff --git a/third_party/blink/renderer/core/execution_context/navigator_base.cc b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+index 83f427c..3875f62 100644
+--- a/third_party/blink/renderer/core/execution_context/navigator_base.cc
++++ b/third_party/blink/renderer/core/execution_context/navigator_base.cc
+@@ -45,6 +45,8 @@ String GetReducedNavigatorPlatform() {
+   return "MacIntel";
+ #elif BUILDFLAG(IS_WIN)
+   return "Win32";
++#elif BUILDFLAG(IS_CERULIA)
++  return "Cerulia";
+ #elif BUILDFLAG(IS_FUCHSIA)
+   return "";
+ #elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+diff --git a/third_party/blink/renderer/platform/fonts/font_platform_data.cc b/third_party/blink/renderer/platform/fonts/font_platform_data.cc
+index 1a6176f..71507a5 100644
+--- a/third_party/blink/renderer/platform/fonts/font_platform_data.cc
++++ b/third_party/blink/renderer/platform/fonts/font_platform_data.cc
+@@ -230,7 +230,9 @@ WebFontRenderStyle FontPlatformData::QuerySystemRenderStyle(
+     TextRenderingMode text_rendering) {
+   WebFontRenderStyle result;
+
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_IOS)
++// Cerulia uses the default WebFontRenderStyle, not the Linux font service.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_IOS) && \
++    !BUILDFLAG(IS_CERULIA)
+   // If the font name is missing (i.e. probably a web font) or the sandbox is
+   // disabled, use the system defaults.
+   if (family.length() && Platform::Current()->GetSandboxSupport()) {
+@@ -255,7 +257,7 @@ WebFontRenderStyle FontPlatformData::QuerySystemRenderStyle(
+     result.hint_style = 0;
+   }
+ #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_FUCHSIA) &&
+-        // !BUILDFLAG(IS_IOS)
++        // !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_CERULIA)
+
+   return result;
+ }
 diff --git a/third_party/blink/renderer/platform/wtf/stack_util.cc b/third_party/blink/renderer/platform/wtf/stack_util.cc
 index 975302f..002509e 100644
 --- a/third_party/blink/renderer/platform/wtf/stack_util.cc
@@ -3747,6 +7156,19 @@ index 442e4cc..2a15b8f 100644
    if (current_toolchain == default_toolchain) {
      copy_exe("dump_syms") {
        has_exe_suffix = _tests_launcher_toolchain_has_exe_suffix
+diff --git a/third_party/libjpeg_turbo/BUILD.gn b/third_party/libjpeg_turbo/BUILD.gn
+index b423384..e782ce1 100644
+--- a/third_party/libjpeg_turbo/BUILD.gn
++++ b/third_party/libjpeg_turbo/BUILD.gn
+@@ -162,7 +162,7 @@ if (current_cpu == "x86" || current_cpu == "x64") {
+       }
+     } else if (is_mac || is_ios) {
+       defines += [ "MACHO" ]
+-    } else if (is_linux || is_android || is_fuchsia || is_chromeos) {
++    } else if (is_linux || is_android || is_fuchsia || is_chromeos || is_cerulia) {
+       defines += [ "ELF" ]
+     }
+   }
 diff --git a/third_party/libxml/BUILD.gn b/third_party/libxml/BUILD.gn
 index b435302..6c7d1fa 100644
 --- a/third_party/libxml/BUILD.gn
@@ -3760,6 +7182,35 @@ index b435302..6c7d1fa 100644
    os_include = "linux"
  } else if (is_apple) {
    os_include = "mac"
+diff --git a/third_party/libxslt/BUILD.gn b/third_party/libxslt/BUILD.gn
+index 6460d87..c161915 100644
+--- a/third_party/libxslt/BUILD.gn
++++ b/third_party/libxslt/BUILD.gn
+@@ -92,7 +92,10 @@ static_library("libxslt") {
+   }
+
+   cflags = []
+-  if (is_linux || is_chromeos || is_android || is_fuchsia) {
++  if (is_cerulia) {
++    include_dirs = [ "cerulia" ]
++    sources += [ "cerulia/config.h" ]
++  } else if (is_linux || is_chromeos || is_android || is_fuchsia) {
+     include_dirs = [ "linux" ]
+   } else if (is_win) {
+     include_dirs = [ "win32" ]
+diff --git a/third_party/libxslt/cerulia/config.h b/third_party/libxslt/cerulia/config.h
+new file mode 100644
+index 0000000..c107dc2
+--- /dev/null
++++ b/third_party/libxslt/cerulia/config.h
+@@ -0,0 +1,7 @@
++// Use the POSIX declarations, but not features absent from the guest CRT.
++#include "../linux/config.h"
++
++#undef HAVE_DLFCN_H
++#undef HAVE_FTIME
++#undef HAVE_STRXFRM_L
++#undef HAVE_SYS_TIMEB_H
 diff --git a/third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/lib.rs b/third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/lib.rs
 index 7afa57a..61b46dc 100644
 --- a/third_party/rust/chromium_crates_io/vendor/libc-v0_2/src/lib.rs
@@ -3907,6 +7358,20 @@ index cd2b6b9..48d5ae4 100644
  if (is_android) {
    _target_platform = "android"
  }
+diff --git a/tools/v8_context_snapshot/v8_context_snapshot.gni b/tools/v8_context_snapshot/v8_context_snapshot.gni
+index ebce96f..386eaf1 100644
+--- a/tools/v8_context_snapshot/v8_context_snapshot.gni
++++ b/tools/v8_context_snapshot/v8_context_snapshot.gni
+@@ -35,7 +35,8 @@ declare_args() {
+   # building Blink twice is slow (and the host toolchain targets the host OS).
+   use_v8_context_snapshot =
+       include_both_v8_snapshots ||
+-      (!is_chromeos && !is_android && !is_castos && !is_fuchsia &&
++      (target_os != "cerulia" && !is_chromeos && !is_android && !is_castos &&
++       !is_fuchsia &&
+        !(host_toolchain == default_toolchain && is_msan) &&
+        !(is_win && host_os != "win") && !(is_mac && host_os != "mac") &&
+        !(is_linux && host_os != "linux"))
 diff --git a/tools/variations/fieldtrial_to_struct.py b/tools/variations/fieldtrial_to_struct.py
 index 4d2158a..f38b969 100644
 --- a/tools/variations/fieldtrial_to_struct.py
@@ -3920,13 +7385,22 @@ index 4d2158a..f38b969 100644
    'mac',
    'windows',
 diff --git a/ui/base/BUILD.gn b/ui/base/BUILD.gn
-index e8432d3..901cf23 100644
+index e8432d3..21a0c2a 100644
 --- a/ui/base/BUILD.gn
 +++ b/ui/base/BUILD.gn
+@@ -570,7 +570,7 @@ component("base") {
+     deps += [ "//ui/events" ]
+   }
+
+-  if (use_aura && (is_linux || is_chromeos)) {
++  if (use_aura && (is_linux || is_chromeos || is_cerulia)) {
+     sources += [ "resource/resource_bundle_auralinux.cc" ]
+   }
+
 @@ -582,7 +582,7 @@ component("base") {
      public_deps += [ "//ui/base/glib" ]
    }
- 
+
 -  if (is_chromeos || (use_aura && is_linux) || is_fuchsia) {
 +  if (is_cerulia || is_chromeos || (use_aura && is_linux) || is_fuchsia) {
      sources += [
@@ -3935,12 +7409,27 @@ index e8432d3..901cf23 100644
 @@ -705,7 +705,7 @@ component("features") {
    ]
  }
- 
+
 -if (is_win || is_mac || is_linux || is_chromeos) {
 +if (is_cerulia || is_win || is_mac || is_linux || is_chromeos) {
    static_library("pixel_diff_test_support") {
      testonly = true
      sources = [
+diff --git a/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc b/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc
+index 58c2c07..d3382e3 100644
+--- a/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc
++++ b/ui/base/accelerators/global_accelerator_listener/global_accelerator_listener_ozone.cc
+@@ -55,8 +55,9 @@ GlobalAcceleratorListener* GlobalAcceleratorListener::GetInstance() {
+         new GlobalAcceleratorListenerLinux(nullptr, GetSessionName());
+     return linux_instance;
+   }
+-  return nullptr;
++
+ #endif
++  return nullptr;
+ }
+
+ // static
 diff --git a/ui/base/clipboard/clipboard_constants.h b/ui/base/clipboard/clipboard_constants.h
 index 5d30691..f5db638 100644
 --- a/ui/base/clipboard/clipboard_constants.h
@@ -4015,6 +7504,40 @@ index c69dd14..2d59bd4 100644
  #define DOM_CODE(usb, evdev, xkb, win, mac, code, id) \
    { usb, usb, code }
  #else
+diff --git a/ui/gfx/BUILD.gn b/ui/gfx/BUILD.gn
+index 361cc1a..b869115 100644
+--- a/ui/gfx/BUILD.gn
++++ b/ui/gfx/BUILD.gn
+@@ -398,10 +398,10 @@ component("gfx") {
+     deps += [ "//third_party/harfbuzz" ]
+
+-    if (is_android || is_fuchsia || is_ios) {
+-      sources += [
+-        "font_fallback_skia.cc",
+-        "font_render_params_skia.cc",
+-      ]
++    if (is_android || is_fuchsia || is_ios || is_cerulia) {
++      sources += [ "font_fallback_skia.cc" ]
++    }
++    if (is_android || is_fuchsia || is_ios || is_cerulia) {
++      sources += [ "font_render_params_skia.cc" ]
+     }
+
+     if (is_android || is_fuchsia || is_win || is_apple) {
+diff --git a/ui/gfx/animation/animation.cc b/ui/gfx/animation/animation.cc
+index 5b4c00b..d8fca77 100644
+--- a/ui/gfx/animation/animation.cc
++++ b/ui/gfx/animation/animation.cc
+@@ -115,7 +115,8 @@ base::TimeDelta Animation::RichAnimationDuration(base::TimeDelta duration) {
+   return ShouldRenderRichAnimation() ? duration : base::TimeDelta();
+ }
+
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_IOS) || BUILDFLAG(IS_FUCHSIA) || \
++    BUILDFLAG(IS_CERULIA)
+ // static
+ bool Animation::ShouldRenderRichAnimationImpl() {
+   return true;
 diff --git a/ui/gfx/mojom/native_handle_types_mojom_traits.cc b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
 index 22313e6..5de8c8a 100644
 --- a/ui/gfx/mojom/native_handle_types_mojom_traits.cc
@@ -4074,6 +7597,21 @@ index dbf5936..697b74d 100644
         is_fuchsia || is_ios)
  
  component("menus") {
+diff --git a/ui/message_center/dummy_message_center.cc b/ui/message_center/dummy_message_center.cc
+index cb30186..8b0b134 100644
+--- a/ui/message_center/dummy_message_center.cc
++++ b/ui/message_center/dummy_message_center.cc
+@@ -9,8 +9,8 @@
+ // and link with Android implementations of Chrome which do not have
+ // notification systems yet. This is to avoid spreading compile-time flags
+ // everywhere in the code.
+-#if !(BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA))
+-#error This file should only be used in Android and Fuchsia.
++#if !(BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_CERULIA))
++#error This file is only for platforms without a native message center.
+ #endif
+
+ namespace message_center {
 diff --git a/ui/strings/app_locale_settings.grd b/ui/strings/app_locale_settings.grd
 index 7bd6a4b..c3eda27 100644
 --- a/ui/strings/app_locale_settings.grd
@@ -4088,13 +7626,31 @@ index 7bd6a4b..c3eda27 100644
               backups. We try to use the system font if possible. -->
          <message name="IDS_WEB_FONT_FAMILY" use_name_for_id="true">
 diff --git a/ui/views/BUILD.gn b/ui/views/BUILD.gn
-index 409bbe5..830c2cc 100644
+index 409bbe5..607bddf 100644
 --- a/ui/views/BUILD.gn
 +++ b/ui/views/BUILD.gn
+@@ -986,7 +986,7 @@ component("views") {
+           "//ui/base:ozone_buildflags",
+         ]
+       }
+-      if (is_linux || is_fuchsia) {
++      if (is_linux || is_fuchsia || is_cerulia) {
+         public += [
+           "widget/desktop_aura/desktop_drag_drop_client_ozone.h",
+           "widget/desktop_aura/desktop_window_tree_host_platform.h",
+@@ -1043,7 +1043,7 @@ component("views") {
+     }
+   }
+
+-  if (is_fuchsia) {
++  if (is_fuchsia || is_cerulia) {
+     sources += [ "controls/menu/menu_config_fuchsia.cc" ]
+   }
+
 @@ -1052,7 +1052,7 @@ component("views") {
    }
  }
- 
+
 -if (is_win || is_mac || is_linux || is_chromeos) {
 +if (is_cerulia || is_win || is_mac || is_linux || is_chromeos) {
    static_library("view_pixel_diff_test_support") {
@@ -4138,3 +7694,73 @@ index dbce402..40fe358 100644
    }
  
    declare_args() {
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -2024,7 +2024,8 @@
+     deps += [ "//third_party/blink/renderer/platform/widget/compositing/android_webview" ]
+   }
+ 
+-  if (is_fuchsia) {
++  if (is_fuchsia || is_cerulia) {
++    # Generic Skia fallback; no FontConfig or Linux sandbox IPC is required.
+     sources += [ "fonts/fuchsia/font_cache_fuchsia.cc" ]
+   }
+ 
+diff --git a/content/renderer/BUILD.gn b/content/renderer/BUILD.gn
+--- a/content/renderer/BUILD.gn
++++ b/content/renderer/BUILD.gn
+@@ -189,6 +189,9 @@
+   if (is_linux || is_chromeos) {
+     sources += [ "renderer_main_platform_delegate_linux.cc" ]
+   }
++  if (is_cerulia) {
++    sources += [ "renderer_main_platform_delegate_cerulia.cc" ]
++  }
+ 
+   if (is_mac) {
+     sources += [
+diff --git a/media/audio/fake_audio_manager.cc b/media/audio/fake_audio_manager.cc
+--- a/media/audio/fake_audio_manager.cc
++++ b/media/audio/fake_audio_manager.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "media/audio/fake_audio_manager.h"
++
++#include "build/build_config.h"
+ 
+ #include <algorithm>
+ #include <utility>
+diff --git a/content/renderer/renderer_main_platform_delegate_cerulia.cc b/content/renderer/renderer_main_platform_delegate_cerulia.cc
+new file mode 100644
+--- /dev/null
++++ b/content/renderer/renderer_main_platform_delegate_cerulia.cc
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "content/renderer/renderer_main_platform_delegate.h"
++
++// Cerulia is not Linux: there is no setuid sandbox, seccomp-bpf policy,
++// zygote or /proc/cpuinfo. Isolation is enforced by the kernel through
++// per-process address spaces and fd tables (user_range_ok on every user
++// pointer), so there is no Linux-specific lockdown to initialize here.
++// Nothing is disabled: the kernel never offered those Linux facilities.
++namespace content {
++
++RendererMainPlatformDelegate::RendererMainPlatformDelegate(
++    const MainFunctionParams& parameters) {}
++
++RendererMainPlatformDelegate::~RendererMainPlatformDelegate() {}
++
++void RendererMainPlatformDelegate::PlatformInitialize() {}
++
++void RendererMainPlatformDelegate::PlatformUninitialize() {}
++
++bool RendererMainPlatformDelegate::EnableSandbox() {
++  return true;
++}
++
++}  // namespace content

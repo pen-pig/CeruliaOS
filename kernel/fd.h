@@ -63,7 +63,9 @@ typedef enum {
     FD_TYPE_STDOUT,
     FD_TYPE_STDERR,
     FD_TYPE_FILE,
-    FD_TYPE_PIPE            /* 匿名管道端（读/写端同类型，方向由 writable 字段区分） */
+    FD_TYPE_PIPE,           /* 匿名管道端（读/写端同类型，方向由 writable 字段区分） */
+    FD_TYPE_LOCAL_STREAM,  /* 两个环形通道：data=接收端，offset=发送端槽号 */
+    FD_TYPE_VM_SHARE       /* explicit, refcounted shared-memory capability */
 } fd_type_t;
 
 typedef struct {
@@ -100,6 +102,24 @@ int fd_lseek(fd_table_t *t, int fd, int32_t offset, int whence);
 /* 创建一对管道 fd：u_fds[0]=只读端，u_fds[1]=只写端（u_fds 已由 syscall.c
  * 用 user_range_ok 校验可写）。成功返回 0，池耗尽/无空 fd 返回 -1。 */
 int fd_pipe(fd_table_t *t, int *u_fds);
+int fd_local_stream_pair(fd_table_t *t, int *fds, uint32_t flags);
+int fd_local_stream_ready(const fd_table_t *t, uint32_t fd);
+int fd_local_stream_state(const fd_table_t *t, uint32_t fd, uint32_t *identity, uint32_t *ready);
+int fd_local_stream_control(fd_table_t *t, uint32_t fd, uint32_t op, uint32_t value);
+struct uservm_region;
+int fd_install_vm_share(fd_table_t *t, const struct uservm_region *cap);
+int fd_copy_vm_share(const fd_table_t *t, uint32_t fd, struct uservm_region *cap);
+int fd_local_stream_try_io(fd_table_t *t, uint32_t fd, void *buf,
+                           uint32_t bytes, int write);
+int fd_local_stream_send_rights(fd_table_t *t, uint32_t fd, const void *buf,
+                                uint32_t bytes, const uint32_t *fds, uint32_t count);
+int fd_local_stream_recv_rights(fd_table_t *t, uint32_t fd, void *buf,
+                                uint32_t bytes, uint32_t *fds, uint32_t *count);
+int fd_is_ipc(const fd_table_t *t, uint32_t fd);
+/* Spawn uses this only for prevalidated IPC sources and distinct free
+ * destinations, with interrupts disabled before the child is published. */
+void fd_inherit_ipc(fd_table_t *dst, uint32_t child_fd,
+                    const fd_table_t *src, uint32_t source_fd);
 
 /*
  * 复制一张 fd 表（fork 用）：dst 先整体清为空白表，再逐条复制 src 的条目。

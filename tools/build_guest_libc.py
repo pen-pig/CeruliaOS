@@ -11,27 +11,29 @@ from build_v8_bootstrap import MUSL, COMMON, check
 
 
 FILES = {
-    "ctype": "isalnum isalpha isblank iscntrl isdigit isgraph isprint ispunct isspace islower isupper isxdigit tolower toupper "
+    "ctype": "isalnum isalpha isblank iscntrl isdigit isgraph isprint ispunct isspace islower isupper isxdigit isascii tolower toupper "
              "iswlower iswupper towctrans __ctype_get_mb_cur_max iswalnum iswalpha iswblank "
              "iswcntrl iswdigit iswgraph iswprint iswpunct iswspace iswxdigit iswctype",
     "errno": "strerror",
-    "multibyte": "internal btowc wctob mbrlen mbrtowc mbsinit mbsnrtowcs mbsrtowcs mbtowc wcrtomb wcsnrtombs wcsrtombs",
+    "multibyte": "internal btowc wctob mbrlen mbrtowc mbstowcs mbsinit mbsnrtowcs mbsrtowcs mbtowc wcrtomb wcsnrtombs wcsrtombs",
+    "network": "htonl htons ntohl ntohs inet_ntop inet_pton in6addr_any in6addr_loopback gai_strerror",
     "locale": "c_locale localeconv strcoll strxfrm wcscoll wcsxfrm strtod_l langinfo __lctrans __mo_lookup",
-    "time": "strftime strptime timegm gmtime_r __secs_to_tm __tm_to_secs __month_to_secs __year_to_secs",
+    "time": "difftime strftime wcsftime strptime timegm gmtime_r __secs_to_tm __tm_to_secs __month_to_secs __year_to_secs",
     "regex": "fnmatch",
     "signal": "sigemptyset sigfillset sigismember sigaddset sigdelset",
-    "stdlib": "abs strtol strtod wcstol wcstod",
+    "stdlib": "abs llabs div atoi atol atof bsearch qsort qsort_nr strtol strtod wcstol wcstod",
+    "prng": "rand rand_r",
     "internal": "intscan floatscan shgetc",
     "stdio": "printf fprintf vfprintf snprintf vsnprintf sprintf vsprintf vprintf "
              "fread fwrite fseek ftell feof ferror clearerr fputs fgets "
              "fileno __towrite __toread __overflow __uflow fwide fgetwc getwc fputwc "
-             "ungetwc ungetc vasprintf vsscanf sscanf vfscanf",
+             "ungetwc ungetc rewind vasprintf swprintf vswprintf vfwprintf vsscanf sscanf vfscanf fscanf puts",
     "string": "strerror_r strcasecmp strncasecmp wcschr wcscmp wmemcmp strlen strnlen strcmp strncmp strchr strchrnul strrchr strcpy stpcpy "
-              "strncpy stpncpy strdup strcat strstr memchr memrchr wmemchr wcslen strspn strcspn",
-    "math": "ldexpf scalbnf llround frexpl frexp scalbnl scalbn copysignl copysign fabs fabsf fabsl lrint __signbitl __fpclassifyl "
+              "strncpy stpncpy strdup strcat strncat strstr memchr memrchr wmemchr wmemcpy wcslen wcsnlen wcscpy wcsncmp wcspbrk wcscspn strspn strcspn",
+    "math": "atanh atanhf lround lrintf nearbyintf frexpf ilogbf __fpclassify __fpclassifyf ldexpf scalbnf llround frexpl frexp scalbnl scalbn copysignl copysign fabs fabsf fabsl lrint __signbitl __fpclassifyl "
             "acos asin atan atan2 cos sin tan cosh sinh tanh cbrt exp expm1 exp_data "
             "log log_data log1p log2 log2_data log10 pow pow_data sqrt sqrt_data "
-            "fmod floor ceil ceilf round trunc rint nearbyint exp2 ldexp fmodl __cos __sin __tan __rem_pio2 "
+            "fmod remainder remquo floorl powl __polevll llrint llroundf lroundf floor ceil ceilf round trunc rint nearbyint exp2 ldexp fmodl __cos __sin __tan __rem_pio2 "
             "__rem_pio2_large __expo2 modf modff nan nanf nextafter nextafterf",
 }
 
@@ -58,6 +60,7 @@ def build(archive, work, out):
     files = [src / "src" / group / (name + ".c")
              for group, names in FILES.items() for name in names.split()]
     files += sorted((src / "src/math").glob("__math_*.c"))
+    files += [src / "src/setjmp/i386" / name for name in ("setjmp.s", "longjmp.s")]
     files.append(ROOT / "user/libcxx_port/native_stdio.c")
     files.append(ROOT / "user/libcxx_port/native_fenv.c")
     files.append(ROOT / "user/libcxx_port/native_locale.c")

@@ -70,7 +70,17 @@ set -- -D_GNU_SOURCE "$@"
 # These are declaration-only headers; target objects use Cerulia's static CRT.
 # Match GCC's i386 SysV calls and Rust S128. The bare-metal Clang default
 # only guarantees four bytes; aligned SSE stores in guest libc then fault.
-exec "$llvm/$driver" "$@" --target=i686-unknown-none-elf -ffreestanding \
+# Pass the real compiler and the complete target command to ccache.
+compiler=("$llvm/$driver")
+if command -v ccache >/dev/null && [[ ${CERULIA_USE_CCACHE:-1} != 0 ]]; then
+  export CCACHE_COMPILERCHECK=${CCACHE_COMPILERCHECK:-content}
+  # Share the existing AOSP cache; respect explicit overrides and its quota.
+  if [[ -z ${CCACHE_DIR:-} && -d /aosp/.ccache && -w /aosp/.ccache ]]; then
+    export CCACHE_DIR=/aosp/.ccache
+  fi
+  compiler=(ccache "${compiler[@]}")
+fi
+exec "${compiler[@]}" "$@" --target=i686-unknown-none-elf -ffreestanding \
   -mstack-alignment=16 \
   -fno-pic -fno-pie -fno-stack-protector -fno-emulated-tls -ftls-model=local-exec \
   -D__cerulia__ -I "$bin/../include" -nostdlibinc \
@@ -129,7 +139,7 @@ done
 cxx_flags=(-std=c++20)
 cxx_sources=(runtime_new libcxx_port/native_abort)
 if [[ $# == 3 ]]; then
-  for name in native_clock native_sync native_events native_vm native_process native_assets; do
+  for name in native_clock native_sync native_events native_vm native_process native_assets native_compat native_socket; do
     "$sdk/bin/cc" -std=c11 -Os -ffunction-sections -fdata-sections -c \
       "$root/user/chromium_port/$name.c" -o "$w/$name.o"
   done

@@ -133,6 +133,7 @@ int fs_get_perm(const char *path, uint16_t *mode, uint16_t *uid, uint16_t *gid);
 int fs_check_read(const char *path);
 int fs_check_write(const char *path);          /* 已有文件的 w 位 */
 int fs_check_exec(const char *path);
+uint32_t fs_claimable_directory(const char *path); /* fs operation lock required */
 int fs_check_parent_write(const char *path);   /* 父目录 w+x：创建/删除/建目录用 */
 /* chmod/chown：0=成功 -1=路径不存在 -2=权限不足（非 owner/root） -3=卷不支持（FAT/exFAT 等） */
 int fs_chmod(const char *path, uint16_t mode);

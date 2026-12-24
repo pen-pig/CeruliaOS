@@ -9,6 +9,13 @@
 #include <unistd.h>
 #include "runtime_threads.h"
 
+// Cerulia exposes UTC only until a timezone database is implemented.
+long timezone = 0;
+int daylight = 0;
+static char utc_zone[] = "UTC";
+char *tzname[2] = {utc_zone, utc_zone};
+void tzset(void) {}
+
 // No zone database yet. Keep libc in UTC, including musl's tm_zone
 // pointer, and use the same time64 conversions for pre/post-2038 dates.
 const char __utc[] = "UTC";
@@ -27,6 +34,13 @@ struct tm *localtime(const time_t *seconds) {
 }
 
 time_t mktime(struct tm *value) { return timegm(value); }
+
+unsigned sleep(unsigned seconds) {
+    struct timespec duration = {seconds, 0};
+    // The current runtime does not deliver POSIX signals; on failure report
+    // the duration as unslept rather than claiming the timer completed.
+    return nanosleep(&duration, NULL) == 0 ? 0 : seconds;
+}
 
 int usleep(useconds_t us) {
     struct timespec duration = {us / 1000000u, (long)(us % 1000000u) * 1000};

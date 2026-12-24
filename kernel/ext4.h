@@ -49,4 +49,6 @@ int      ext4_set_perm(const char *path, uint16_t mode, uint16_t uid, uint16_t g
 /* 格式化：在 drive 上创建 ext4 卷（1024B 块，单块组）并挂载；0=成功 */
 int      ext4_format(uint8_t drive, uint32_t part_start);
 
+uint32_t ext4_directory_identity(const char *path);
+
 #endif

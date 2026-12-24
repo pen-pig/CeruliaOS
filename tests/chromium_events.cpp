@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include "runtime_crt.h"
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -63,6 +64,18 @@ void* child(void* arg) {
     return arg;
 }
 int check_startup() {
+    runtime_process_info_t process{};
+    CHECK(cerulia_call3(SYS_RUNTIME_CAPS, 0, 0, 0) & RUNTIME_CAP_PROCESS_INFO);
+    CHECK(cerulia_call3(SYS_PROCESS_INFO, 0, (uintptr_t)&process, 0) == 0);
+    CHECK(process.pid == static_cast<unsigned>(getpid()));
+    unsigned long long now = 0;
+    CHECK(cerulia_call3(SYS_MONOTONIC_MS, (uintptr_t)&now, 0, 0) == 0);
+    CHECK(process.started_ms <= now && process.cpu_ms <= now - process.started_ms + 1);
+    runtime_process_info_t unchanged = process;
+    CHECK(cerulia_call3(SYS_PROCESS_INFO, 0xffffffffu, (uintptr_t)&unchanged, 0) != 0);
+    CHECK(!memcmp(&process, &unchanged, sizeof(process)));
+    CHECK(cerulia_call3(SYS_PROCESS_INFO, 0, 0, 0) != 0);
+
     runtime_account_t account{};
     CHECK(cerulia_call3(SYS_ACCOUNT_INFO, (uintptr_t)&account, 0, 0) == 0);
     CHECK(getuid() == account.uid && geteuid() == getuid() && getgid() == account.gid);
@@ -76,6 +89,11 @@ int check_startup() {
     free(current);
     bool directory_ok = false;
     std::thread files([&] {
+        runtime_process_info_t worker_process{};
+        if (cerulia_call3(SYS_PROCESS_INFO, 0, (uintptr_t)&worker_process, 0) ||
+            worker_process.pid != process.pid ||
+            worker_process.started_ms != process.started_ms ||
+            worker_process.cpu_ms < process.cpu_ms) return;
         if (mkdir("Chromium", 0700) && errno != EEXIST) return;
         if (!mkdir("/home/root/Chromium", 0700) || errno != EEXIST) return;
         DIR* dir = opendir(account.home);
@@ -146,6 +164,94 @@ int check_startup() {
     CHECK(partition_alloc::TrySetSystemPagesAccess(base, length, rw) && *p == 0);
     partition_alloc::FreePages(base, length);
 #endif
+    return 0;
+}
+
+int check_local_socketpair() {
+    int pair[2] = {-1, -1};
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair));
+    int alias = dup(pair[0]);
+    CHECK(alias >= 0 && fcntl(pair[0], F_GETFD) == FD_CLOEXEC &&
+          fcntl(alias, F_GETFD) == 0);
+    CHECK(!fcntl(alias, F_SETFL, 0));
+    CHECK(!(fcntl(pair[0], F_GETFL) & O_NONBLOCK));
+    CHECK(!fcntl(alias, F_SETFL, O_NONBLOCK));
+    CHECK(fcntl(pair[0], F_GETFL) & O_NONBLOCK);
+    CHECK(!close(alias));
+    struct pollfd p = {pair[1], POLLIN, 0};
+    char ch = 0;
+    CHECK(poll(&p, 1, 0) == 0);
+    CHECK(recv(pair[1], &ch, 1, 0) == -1 && errno == EAGAIN);
+    CHECK(send(pair[0], "c", 1, MSG_NOSIGNAL) == 1);
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLIN));
+    CHECK(recv(pair[1], &ch, 1, 0) == 1 && ch == 'c');
+    CHECK(send(pair[0], "w", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1);
+    bool worker_ok = false;
+    std::thread worker([&] {
+        char input = 0;
+        errno = 0;
+        worker_ok = recv(pair[1], &input, 1, MSG_DONTWAIT) == 1 && input == 'w' &&
+            read(pair[1], &input, 1) == -1 && errno == EAGAIN &&
+            write(pair[1], "r", 1) == 1;
+    });
+    worker.join();
+    CHECK(worker_ok && recv(pair[0], &ch, 1, MSG_DONTWAIT) == 1 && ch == 'r');
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    CHECK(ep >= 0);
+    struct epoll_event e = {}, hit = {};
+    e.events = EPOLLIN | EPOLLONESHOT;
+    e.data.u64 = 0xabc;
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, pair[1], &e));
+    CHECK(!epoll_wait(ep, &hit, 1, 0));
+    CHECK(send(pair[0], "e", 1, MSG_DONTWAIT) == 1);
+    CHECK(epoll_wait(ep, &hit, 1, 0) == 1 && hit.data.u64 == 0xabc &&
+          (hit.events & EPOLLIN));
+    CHECK(!epoll_wait(ep, &hit, 1, 0));
+    CHECK(recv(pair[1], &ch, 1, 0) == 1 && ch == 'e');
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_MOD, pair[1], &e));
+    CHECK(!close(pair[0]));
+    CHECK(poll(&p, 1, 0) == 1 && (p.revents & POLLHUP));
+    CHECK(recv(pair[1], &ch, 1, 0) == 0);
+    CHECK(send(pair[1], "d", 1, MSG_NOSIGNAL) == -1 && errno == EPIPE);
+    CHECK(!close(pair[1]));
+    const int stale_fd = pair[1];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair));
+    CHECK(pair[1] == stale_fd);
+    CHECK(send(pair[0], "n", 1, MSG_DONTWAIT) == 1);
+    CHECK(!epoll_wait(ep, &hit, 1, 0));
+    e.data.u64 = 0xdef;
+    CHECK(!epoll_ctl(ep, EPOLL_CTL_ADD, pair[1], &e));
+    CHECK(epoll_wait(ep, &hit, 1, 5) == 1 && hit.data.u64 == 0xdef);
+    CHECK(!close(pair[0]) && !close(pair[1]) && !close(ep));
+
+    int pipefd[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) && !pipe(pipefd));
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))] = {};
+    struct iovec iov = {&ch, 1};
+    struct msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    CHECK(cmsg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cmsg), &pipefd[0], sizeof(pipefd[0]));
+    ch = 'p';
+    CHECK(sendmsg(pair[0], &msg, MSG_DONTWAIT | MSG_NOSIGNAL) == 1);
+    CHECK(!close(pipefd[0]));
+    CHECK(write(pipefd[1], "x", 1) == 1 && !close(pipefd[1]));
+    CHECK(recvmsg(pair[1], &msg, MSG_DONTWAIT) == 1 && ch == 'p');
+    cmsg = CMSG_FIRSTHDR(&msg);
+    CHECK(cmsg && cmsg->cmsg_len == CMSG_LEN(sizeof(int)) &&
+          cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS);
+    int received_fd = -1;
+    memcpy(&received_fd, CMSG_DATA(cmsg), sizeof(received_fd));
+    CHECK(read(received_fd, &ch, 1) == 1 && ch == 'x');
+    CHECK(read(received_fd, &ch, 1) == 0);
+    CHECK(!close(received_fd) && !close(pair[0]) && !close(pair[1]));
     return 0;
 }
 int check_assets() {
@@ -349,6 +455,7 @@ int check_workers() {
 
 extern "C" int main(int, char**, char**) {
     if (int rc = check_startup()) return rc;
+    if (int rc = check_local_socketpair()) return rc;
     if (int rc = check_assets()) return rc;
     if (int rc = check_shared_views()) return rc;
     if (int rc = check_pages()) return rc;

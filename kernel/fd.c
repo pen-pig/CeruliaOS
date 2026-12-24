@@ -20,6 +20,7 @@
 #include "task.h"          /* task_sleep / task_wake_all：pipe 阻塞读写的唯一睡眠路径 */
 #include "irqflags.h"
 #include "sysvol.h"
+#include "../user/runtime_abi.h"
 
 /* ---------- pipe（匿名管道，步骤 6c 用户态生态第一步） ----------
  * 静态对象池、无动态分配：用尽则 fail closed 返回 -1。每个 pipe 一个 4096
@@ -36,7 +37,17 @@
 #define PIPE_BUF   4096u           /* 每 pipe 环形缓冲字节数 */
 
 typedef struct {
+    uint8_t type, writable;
+    uint32_t size, offset, generation;
+    uint8_t *data;
+} ipc_right_t;
+
+typedef struct {
     uint8_t   used;               /* 1 = 已分配；0 = 空闲（释放回池） */
+    uint8_t   read_flags;         /* status flags of the local endpoint that reads this ring */
+    uint8_t   rights_count;
+    ipc_right_t *rights;
+    uint32_t  rights_ahead;       /* unread bytes before the attached byte */
     uint16_t  ref_r;              /* 读端打开数 */
     uint16_t  ref_w;              /* 写端打开数 */
     uint32_t  head;               /* 写位置（环形，[0,PIPE_BUF)） */
@@ -54,6 +65,8 @@ typedef struct {
  * 挪去 .bss.hi 也不行——那个段只剩 ~21KB 余量。所以元数据静态、
  * 缓冲运行时从 kmalloc 申请，失败即 fail closed。 */
 static pipe_t g_pipes[PIPE_MAX];
+static uint32_t next_stream_identity = 1;
+_Static_assert(MAX_TASKS * MAX_OPEN_FDS < 65535u, "IPC reference count width");
 
 /* 从池里取一个空闲 pipe 对象（含缓冲），成功返回下标，
  * 池耗尽或 kmalloc 失败返回 -1。任何失败路径都不残留半成品（used 不许被
@@ -65,6 +78,9 @@ static int pipe_alloc(void) {
             if (buf == 0) return -1;            /* 没内存就别占槽 */
             for (uint32_t k = 0; k < PIPE_BUF; k++) buf[k] = 0;
             g_pipes[i].used = 1;
+            g_pipes[i].read_flags = 0;
+            g_pipes[i].rights_count = 0;
+            g_pipes[i].rights = 0;
             g_pipes[i].buf = buf;
             g_pipes[i].ref_r = 0;
             g_pipes[i].ref_w = 0;
@@ -90,6 +106,60 @@ static void pipe_free(pipe_t *p) {
     p->ref_r = 0;
     p->ref_w = 0;
     p->used = 0;
+}
+
+static void pipe_put_end(pipe_t *pipe, int write_end);
+
+static uservm_region_t share_cap(uint8_t *data, uint32_t pages, uint32_t first,
+                                 uint32_t handle, int writable) {
+    return (uservm_region_t){0, pages, writable ? 0 : RUNTIME_VM_READ_ONLY,
+                             (pmm_frames_t *)data, handle, first};
+}
+
+static void pipe_discard_rights(pipe_t *pipe) {
+    uint32_t n = pipe->rights_count;
+    ipc_right_t *rights = pipe->rights;
+    pipe->rights_count = 0;
+    pipe->rights = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const ipc_right_t *right = &rights[i];
+        if (right->type == FD_TYPE_PIPE) {
+            pipe_put_end((pipe_t *)right->data, right->writable);
+        } else {
+            uservm_region_t cap = share_cap(right->data, right->size, right->offset,
+                                            right->generation, right->writable);
+            uservm_share_drop(&cap);
+        }
+    }
+    kfree(rights);
+}
+
+static void pipe_put_end(pipe_t *pipe, int write_end) {
+    uint16_t *ref = write_end ? &pipe->ref_w : &pipe->ref_r;
+    if (*ref) --*ref;
+    if (!pipe->ref_r && pipe->rights_count) pipe_discard_rights(pipe);
+    task_wake_all(&pipe->wq);
+    if (!pipe->ref_w && !pipe->ref_r) pipe_free(pipe);
+}
+
+static void pipe_read_bytes(pipe_t *pipe, uint8_t *buf, uint32_t bytes) {
+    if (pipe->rights_count) {
+        if (bytes > pipe->rights_ahead) pipe_discard_rights(pipe);
+        else pipe->rights_ahead -= bytes;
+    }
+    for (uint32_t i = 0; i < bytes; ++i)
+        buf[i] = pipe->buf[(pipe->tail + i) % PIPE_BUF];
+    pipe->tail = (pipe->tail + bytes) % PIPE_BUF;
+    pipe->count -= bytes;
+    task_wake_all(&pipe->wq);
+}
+
+static void pipe_write_bytes(pipe_t *pipe, const uint8_t *buf, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; ++i)
+        pipe->buf[(pipe->head + i) % PIPE_BUF] = buf[i];
+    pipe->head = (pipe->head + bytes) % PIPE_BUF;
+    pipe->count += bytes;
+    task_wake_all(&pipe->wq);
 }
 
 /* ---------- 小工具 ---------- */
@@ -219,6 +289,23 @@ static int fd_release(fd_table_t *t, int fd, int commit) {
     if (t == 0 || fd < 0 || (uint32_t)fd >= MAX_OPEN_FDS) return -1;
     fd_entry_t *e = &t->fds[fd];
     if (e->type == FD_TYPE_FREE) return -1;
+    if (e->type == FD_TYPE_VM_SHARE) {
+        uint32_t flags = irq_save_disable();
+        uservm_region_t cap = share_cap(e->data, e->size, e->offset,
+                                        e->mount_generation, e->writable);
+        *e = (fd_entry_t){0};
+        uservm_share_drop(&cap);
+        irq_restore(flags);
+        return 0;
+    }
+    if (e->type == FD_TYPE_LOCAL_STREAM) {
+        uint32_t flags = irq_save_disable();
+        pipe_put_end((pipe_t *)e->data, 0);
+        pipe_put_end(&g_pipes[e->offset], 1);
+        *e = (fd_entry_t){0};
+        irq_restore(flags);
+        return 0;
+    }
 
     /* pipe 端关闭：递减对应引用计数，两端皆 0 时释放回池，并唤醒对端
      * 重判 EOF（读端全关）/ 无读者（写端全关）。整段关中断避免与睡眠方
@@ -328,6 +415,292 @@ int fd_pipe(fd_table_t *t, int *u_fds) {
 
 /* ---------- 读写 ---------- */
 
+int fd_local_stream_pair(fd_table_t *t, int *fds, uint32_t flags) {
+    if (!t || !fds || (flags & ~(RUNTIME_STREAM_NONBLOCK | RUNTIME_STREAM_CLOEXEC))) return -1;
+    uint32_t irq = irq_save_disable();
+    if (next_stream_identity > 0xfffffffdu) { irq_restore(irq); return -1; }
+    int first = -1, second = -1;
+    for (uint32_t fd = 3; fd < MAX_OPEN_FDS; ++fd) {
+        if (t->fds[fd].type != FD_TYPE_FREE) continue;
+        if (first < 0) first = (int)fd;
+        else { second = (int)fd; break; }
+    }
+    if (second < 0) { irq_restore(irq); return -1; }
+    int a = pipe_alloc();
+    if (a < 0) { irq_restore(irq); return -1; }
+    int b = pipe_alloc();
+    if (b < 0) {
+        pipe_free(&g_pipes[a]);
+        irq_restore(irq);
+        return -1;
+    }
+    g_pipes[a].ref_r = g_pipes[a].ref_w = g_pipes[b].ref_r = g_pipes[b].ref_w = 1;
+    g_pipes[a].wq.head = g_pipes[b].wq.head = -1;
+    g_pipes[a].read_flags = g_pipes[b].read_flags = (uint8_t)(flags & RUNTIME_STREAM_NONBLOCK);
+    t->fds[first] = (fd_entry_t){
+        .type = FD_TYPE_LOCAL_STREAM, .append = (uint8_t)(flags & RUNTIME_STREAM_CLOEXEC),
+        .data = (uint8_t *)&g_pipes[a], .offset = (uint32_t)b,
+        .mount_generation = next_stream_identity++,
+    };
+    t->fds[second] = (fd_entry_t){
+        .type = FD_TYPE_LOCAL_STREAM, .append = (uint8_t)(flags & RUNTIME_STREAM_CLOEXEC),
+        .data = (uint8_t *)&g_pipes[b], .offset = (uint32_t)a,
+        .mount_generation = next_stream_identity++,
+    };
+    fds[0] = first;
+    fds[1] = second;
+    irq_restore(irq);
+    return 0;
+}
+
+int fd_is_ipc(const fd_table_t *t, uint32_t fd) {
+    return t && fd < MAX_OPEN_FDS &&
+        (t->fds[fd].type == FD_TYPE_PIPE || t->fds[fd].type == FD_TYPE_LOCAL_STREAM) &&
+        t->fds[fd].data != 0;
+}
+
+void fd_inherit_ipc(fd_table_t *dst, uint32_t child_fd,
+                    const fd_table_t *src, uint32_t source_fd) {
+    const fd_entry_t *source = &src->fds[source_fd];
+    pipe_t *pipe = (pipe_t *)source->data;
+    /* MAX_TASKS * MAX_OPEN_FDS bounds all references below UINT16_MAX. */
+    if (source->type == FD_TYPE_LOCAL_STREAM) {
+        ++pipe->ref_r;
+        ++g_pipes[source->offset].ref_w;
+    } else if (source->writable) ++pipe->ref_w;
+    else ++pipe->ref_r;
+    dst->fds[child_fd] = *source;
+}
+
+int fd_local_stream_ready(const fd_table_t *t, uint32_t fd) {
+    uint32_t irq = irq_save_disable();
+    if (!fd_is_ipc(t, fd)) {
+        irq_restore(irq);
+        return -1;
+    }
+    const fd_entry_t *e = &t->fds[fd];
+    const pipe_t *rx = (const pipe_t *)e->data;
+    const int duplex = e->type == FD_TYPE_LOCAL_STREAM;
+    const pipe_t *tx = duplex ? &g_pipes[e->offset] : rx;
+    int ready = duplex ? RUNTIME_STREAM_DUPLEX : 0;
+    if (duplex || !e->writable) {
+        if (rx->count) ready |= RUNTIME_STREAM_READABLE;
+        if (!rx->ref_w) ready |= RUNTIME_STREAM_HANGUP;
+    }
+    if (duplex || e->writable) {
+        if (!tx->ref_r) ready |= RUNTIME_STREAM_ERROR;
+        else if (tx->count < PIPE_BUF) ready |= RUNTIME_STREAM_WRITABLE;
+    }
+    irq_restore(irq);
+    return ready;
+}
+
+int fd_local_stream_try_io(fd_table_t *t, uint32_t fd, void *buf,
+                           uint32_t bytes, int write) {
+    if (!t || fd >= MAX_OPEN_FDS || (!buf && bytes)) return -1;
+    uint32_t irq = irq_save_disable();
+    const fd_entry_t *e = &t->fds[fd];
+    if (e->type != FD_TYPE_LOCAL_STREAM || !e->data) {
+        irq_restore(irq);
+        return -1;
+    }
+    if (!bytes) { irq_restore(irq); return 0; }
+    pipe_t *pipe = write ? &g_pipes[e->offset] : (pipe_t *)e->data;
+    uint32_t available = write ? PIPE_BUF - pipe->count : pipe->count;
+    int result;
+    if (write && !pipe->ref_r) result = RUNTIME_STREAM_BROKEN_PIPE;
+    else if (!available) {
+        result = !write && !pipe->ref_w ? 0 : RUNTIME_STREAM_AGAIN;
+    } else {
+        const uint32_t count = bytes < available ? bytes : available;
+        if (write) pipe_write_bytes(pipe, buf, count);
+        else pipe_read_bytes(pipe, buf, count);
+        result = (int)count;
+    }
+    irq_restore(irq);
+    return result;
+}
+
+int fd_local_stream_send_rights(fd_table_t *t, uint32_t fd, const void *buf,
+                                uint32_t bytes, const uint32_t *fds, uint32_t count) {
+    if (!t || fd >= MAX_OPEN_FDS || !buf || !bytes || !count ||
+        count > RUNTIME_STREAM_MAX_RIGHTS) return -1;
+    uint32_t irq = irq_save_disable();
+    int result = -1;
+    const fd_entry_t *e = &t->fds[fd];
+    if (e->type != FD_TYPE_LOCAL_STREAM) goto done;
+    pipe_t *tx = &g_pipes[e->offset];
+    if (!tx->ref_r) { result = RUNTIME_STREAM_BROKEN_PIPE; goto done; }
+    if (tx->rights_count || tx->count == PIPE_BUF) {
+        result = RUNTIME_STREAM_AGAIN;
+        goto done;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        if (fds[i] >= MAX_OPEN_FDS ||
+            (t->fds[fds[i]].type != FD_TYPE_PIPE && t->fds[fds[i]].type != FD_TYPE_VM_SHARE) ||
+            !t->fds[fds[i]].data) goto done;
+    ipc_right_t *rights = kmalloc(count * sizeof(*rights));
+    if (!rights) { result = RUNTIME_STREAM_AGAIN; goto done; }
+    for (uint32_t i = 0; i < count; ++i) {
+        const fd_entry_t *source = &t->fds[fds[i]];
+        rights[i] = (ipc_right_t){source->type, source->writable, source->size,
+                                  source->offset, source->mount_generation, source->data};
+        if (source->type == FD_TYPE_PIPE) {
+            pipe_t *pipe = (pipe_t *)source->data;
+            if (source->writable) ++pipe->ref_w;
+            else ++pipe->ref_r;
+        } else {
+            uservm_region_t cap = share_cap(source->data, source->size, source->offset,
+                                            source->mount_generation, source->writable);
+            uservm_share_hold(&cap);
+        }
+    }
+    tx->rights = rights;
+    tx->rights_count = (uint8_t)count;
+    tx->rights_ahead = tx->count;
+    uint32_t amount = bytes < PIPE_BUF - tx->count ? bytes : PIPE_BUF - tx->count;
+    pipe_write_bytes(tx, buf, amount);
+    result = (int)amount;
+done:
+    irq_restore(irq);
+    return result;
+}
+
+int fd_local_stream_recv_rights(fd_table_t *t, uint32_t fd, void *buf,
+                                uint32_t bytes, uint32_t *fds, uint32_t *count) {
+    if (!t || fd >= MAX_OPEN_FDS || !buf || !bytes || !count ||
+        *count > RUNTIME_STREAM_MAX_RIGHTS) return -1;
+    uint32_t irq = irq_save_disable();
+    int result = -1;
+    const fd_entry_t *e = &t->fds[fd];
+    if (e->type != FD_TYPE_LOCAL_STREAM || !e->data) goto done;
+    pipe_t *rx = (pipe_t *)e->data;
+    uint32_t cap = *count;
+    *count = 0;
+    if (!rx->count) {
+        result = rx->ref_w ? RUNTIME_STREAM_AGAIN : 0;
+        goto done;
+    }
+    uint32_t amount = bytes < rx->count ? bytes : rx->count;
+    if (rx->rights_count && rx->rights_ahead < amount) {
+        uint32_t nr = rx->rights_count;
+        if (cap < nr) {
+            /* Return any prefix but leave the associated byte queued. */
+            amount = rx->rights_ahead;
+            if (!amount) { result = RUNTIME_STREAM_NO_FDS; goto done; }
+        } else {
+            uint32_t free_slots = 0;
+            for (uint32_t i = 3; i < MAX_OPEN_FDS && free_slots < nr; ++i)
+                if (t->fds[i].type == FD_TYPE_FREE) fds[free_slots++] = i;
+            if (free_slots != nr) { result = RUNTIME_STREAM_NO_FDS; goto done; }
+            for (uint32_t i = 0; i < nr; ++i) {
+                const ipc_right_t *right = &rx->rights[i];
+                t->fds[fds[i]] = (fd_entry_t){
+                    .type = right->type, .writable = right->writable, .data = right->data,
+                    .size = right->size, .offset = right->offset,
+                    .mount_generation = right->generation,
+                };
+            }
+            /* The queued references now belong to the installed slots. */
+            *count = nr;
+            kfree(rx->rights);
+            rx->rights = 0;
+            rx->rights_count = 0;
+        }
+    }
+    pipe_read_bytes(rx, buf, amount);
+    result = (int)amount;
+done:
+    irq_restore(irq);
+    return result;
+}
+
+int fd_install_vm_share(fd_table_t *t, const uservm_region_t *cap) {
+    if (!t || !cap || !cap->shared || !cap->frames || !cap->pages) return -1;
+    uint32_t irq = irq_save_disable();
+    for (uint32_t i = 3; i < MAX_OPEN_FDS; ++i) {
+        if (t->fds[i].type != FD_TYPE_FREE) continue;
+        t->fds[i] = (fd_entry_t){
+            .type = FD_TYPE_VM_SHARE, .writable = !(cap->flags & RUNTIME_VM_READ_ONLY),
+            .data = (uint8_t *)cap->frames, .size = cap->pages,
+            .offset = cap->first_page, .mount_generation = cap->shared,
+        };
+        irq_restore(irq);
+        return (int)i;  /* ownership of cap's reference moved into the slot */
+    }
+    irq_restore(irq);
+    return -1;
+}
+
+int fd_copy_vm_share(const fd_table_t *t, uint32_t fd, uservm_region_t *cap) {
+    uint32_t irq = irq_save_disable();
+    if (!t || fd >= MAX_OPEN_FDS || t->fds[fd].type != FD_TYPE_VM_SHARE) {
+        irq_restore(irq);
+        return -1;
+    }
+    const fd_entry_t *e = &t->fds[fd];
+    *cap = share_cap(e->data, e->size, e->offset, e->mount_generation, e->writable);
+    uservm_share_hold(cap);
+    irq_restore(irq);
+    return 0;
+}
+
+int fd_local_stream_state(const fd_table_t *t, uint32_t fd, uint32_t *identity, uint32_t *ready) {
+    uint32_t irq = irq_save_disable();
+    if (!t || fd >= MAX_OPEN_FDS || t->fds[fd].type != FD_TYPE_LOCAL_STREAM) {
+        irq_restore(irq);
+        return -1;
+    }
+    int mask = fd_local_stream_ready(t, fd);
+    if (mask < 0) {
+        irq_restore(irq);
+        return -1;
+    }
+    *identity = t->fds[fd].mount_generation;
+    *ready = (uint32_t)mask;
+    irq_restore(irq);
+    return 0;
+}
+
+int fd_local_stream_control(fd_table_t *t, uint32_t fd, uint32_t op, uint32_t value) {
+    uint32_t irq = irq_save_disable();
+    int result = -1;
+    if (!t || fd >= MAX_OPEN_FDS || t->fds[fd].type != FD_TYPE_LOCAL_STREAM) goto done;
+    fd_entry_t *e = &t->fds[fd];
+    pipe_t *rx = (pipe_t *)e->data;
+    switch (op) {
+    case RUNTIME_STREAM_GET_FLAGS:
+        if (!value) result = rx->read_flags | e->append;
+        break;
+    case RUNTIME_STREAM_SET_NONBLOCK:
+        if (value & ~RUNTIME_STREAM_NONBLOCK) break;
+        rx->read_flags = (uint8_t)value;
+        result = 0;
+        break;
+    case RUNTIME_STREAM_SET_CLOEXEC:
+        if (value & ~RUNTIME_STREAM_CLOEXEC) break;
+        e->append = (uint8_t)value;
+        result = 0;
+        break;
+    case RUNTIME_STREAM_DUP:
+    case RUNTIME_STREAM_DUP_CLOEXEC:
+        for (uint32_t i = value < 3 ? 3 : value; i < MAX_OPEN_FDS; ++i) {
+            if (t->fds[i].type != FD_TYPE_FREE) continue;
+            fd_inherit_ipc(t, i, t, fd);
+            t->fds[i].append = op == RUNTIME_STREAM_DUP_CLOEXEC ? RUNTIME_STREAM_CLOEXEC : 0;
+            result = (int)i;
+            break;
+        }
+        if (result < 0) result = -2;
+        break;
+    default:
+        break;
+    }
+done:
+    irq_restore(irq);
+    return result;
+}
+
 int fd_read(fd_table_t *t, int fd, uint8_t *buf, uint32_t n) {
     if (t == 0 || fd < 0 || (uint32_t)fd >= MAX_OPEN_FDS) return -1;
     if (buf == 0 && n > 0) return -1;
@@ -353,26 +726,26 @@ int fd_read(fd_table_t *t, int fd, uint8_t *buf, uint32_t n) {
 
     /* pipe 读端：读空且有写端 → 睡等数据；写端全关 → EOF(0)；
      * 有数据则读最多 min(n,count) 字节（部分读允许，不阻塞读满）。 */
-    if (e->type == FD_TYPE_PIPE) {
+    if (e->type == FD_TYPE_PIPE || e->type == FD_TYPE_LOCAL_STREAM) {
         pipe_t *p = (pipe_t *)e->data;
         if (p == 0) return -1;
-        if (e->writable) return -1;                 /* 写端不可读 */
+        if (e->type == FD_TYPE_PIPE && e->writable) return -1;
         if (n == 0) return 0;
         for (;;) {
             asm volatile("cli" ::: "memory");       /* 条件判定与入队原子 */
             if (p->count > 0) {
                 uint32_t k = (n < p->count) ? n : p->count;
-                for (uint32_t i = 0; i < k; i++)
-                    buf[i] = p->buf[(p->tail + i) % PIPE_BUF];
-                p->tail  = (p->tail + k) % PIPE_BUF;
-                p->count -= k;
-                task_wake_all(&p->wq);              /* 腾出空间，唤醒写端 */
+                pipe_read_bytes(p, buf, k);
                 asm volatile("sti" ::: "memory");
                 return (int)k;
             }
             if (p->ref_w == 0) {                    /* 全部写端关闭 → EOF */
                 asm volatile("sti" ::: "memory");
                 return 0;
+            }
+            if (e->type == FD_TYPE_LOCAL_STREAM && (p->read_flags & RUNTIME_STREAM_NONBLOCK)) {
+                asm volatile("sti" ::: "memory");
+                return RUNTIME_STREAM_AGAIN;
             }
             task_sleep(&p->wq, 0);                  /* 有写端，睡等数据 */
             /* 回到这里循环重查（task_sleep 内已平衡 cli/sti；下一轮再 cli） */
@@ -400,27 +773,28 @@ int fd_write(fd_table_t *t, int fd, const uint8_t *buf, uint32_t n) {
 
     /* pipe 写端：无读者 → 返回 -1（SIGPIPE 等价，不杀进程）；缓冲满且有读者
      * → 睡等空间；有空间则写最多 min(n,空闲) 字节（部分写允许）。 */
-    if (e->type == FD_TYPE_PIPE) {
-        pipe_t *p = (pipe_t *)e->data;
+    if (e->type == FD_TYPE_PIPE || e->type == FD_TYPE_LOCAL_STREAM) {
+        int duplex = e->type == FD_TYPE_LOCAL_STREAM;
+        pipe_t *p = duplex ? &g_pipes[e->offset] : (pipe_t *)e->data;
         if (p == 0) return -1;
-        if (!e->writable) return -1;                /* 读端不可写 */
+        if (!duplex && !e->writable) return -1;
         if (n == 0) return 0;
         for (;;) {
             asm volatile("cli" ::: "memory");       /* 条件判定与入队原子 */
             if (p->ref_r == 0) {                    /* 无读者 → SIGPIPE 等价 */
                 asm volatile("sti" ::: "memory");
-                return -1;
+                return duplex ? RUNTIME_STREAM_BROKEN_PIPE : -1;
             }
             if (p->count < PIPE_BUF) {
                 uint32_t free = PIPE_BUF - p->count;
                 uint32_t k = (n < free) ? n : free;
-                for (uint32_t i = 0; i < k; i++)
-                    p->buf[(p->head + i) % PIPE_BUF] = buf[i];
-                p->head  = (p->head + k) % PIPE_BUF;
-                p->count += k;
-                task_wake_all(&p->wq);              /* 有数据，唤醒读端 */
+                pipe_write_bytes(p, buf, k);
                 asm volatile("sti" ::: "memory");
                 return (int)k;
+            }
+            if (duplex && (((const pipe_t *)e->data)->read_flags & RUNTIME_STREAM_NONBLOCK)) {
+                asm volatile("sti" ::: "memory");
+                return RUNTIME_STREAM_AGAIN;
             }
             task_sleep(&p->wq, 0);                  /* 满且有读者，睡等空间 */
         }
@@ -452,7 +826,14 @@ int fd_table_dup(fd_table_t *dst, const fd_table_t *src) {
         fd_entry_t *d = &dst->fds[i];
         if (s->type == FD_TYPE_FREE) continue;
 
-        if (s->type == FD_TYPE_PIPE) {
+        if (s->type == FD_TYPE_VM_SHARE) {
+            uservm_region_t cap = share_cap(s->data, s->size, s->offset,
+                                            s->mount_generation, s->writable);
+            uservm_share_hold(&cap);
+            *d = *s;
+        } else if (s->type == FD_TYPE_LOCAL_STREAM) {
+            fd_inherit_ipc(dst, i, src, i);
+        } else if (s->type == FD_TYPE_PIPE) {
             pipe_t *p = (pipe_t *)s->data;
             if (p != 0) {
                 asm volatile("cli" ::: "memory");   /* 调用方已 cli，这里是保险 */

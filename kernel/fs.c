@@ -370,6 +370,10 @@ const fs_info_t *fs_get_info(void) { return &fs_volume; }
 void fs_set_drive(uint8_t drive) {
     if (drive >= BLK_MAX_DRIVE || !user_is_admin() || user_storage_pinned()) return;
     fs_operation_lock();
+    if (task_directory_claimed(0)) {
+        fs_operation_unlock();
+        return;
+    }
     fs_preferred_drive = drive;
     if (fs_type_cur != FS_NONE) {
         fs_generation++;
@@ -427,6 +431,7 @@ static void fs_wipe_head(uint8_t drive, uint32_t start) {
 }
 
 static int fs_format_locked(int fs_type) {
+    if (task_directory_claimed(0)) return -1;
     /* 0 号盘是引导盘：拒绝格式化，防止把启动镜像抹掉 */
     if (fs_preferred_drive == 0 ||
         (fs_type_cur!=FS_NONE && fs_drive_cur!=fs_preferred_drive)) return -1;
@@ -1213,7 +1218,24 @@ int fs_mkdir(const char *name) {
     return -1;      /* EROFS：拒绝建目录 */
 }
 
-int fs_rmdir(const char *name) {
+/* Compare the disk object, not the spelling (FAT has case and 8.3 aliases).
+ * The volume cannot be changed or formatted while a claim is live. */
+static uint32_t fs_directory_identity(const char *full) {
+    if (!full[1] || sysvol_is_path(full)) return 0;
+    if (fs_type_cur == FS_EXFAT) return exfat_directory_identity(full);
+    if (fs_is_fat()) return fat_directory_identity(full);
+    if (fs_type_cur == FS_EXT4) return ext4_directory_identity(full);
+    return 0;
+}
+
+uint32_t fs_claimable_directory(const char *name) {
+    char full[256];
+    if (fs_resolve_path(name, full, sizeof(full)) || fs_check_read(full) ||
+        fs_check_write(full) || fs_check_exec(full)) return 0;
+    return fs_directory_identity(full);
+}
+
+static int fs_rmdir_locked(const char *name) {
     char full[256];
     if (fs_resolve_path(name, full, sizeof(full)) != 0) return -1;
     if (sysvol_is_path(full)) return -1;        /* 系统卷只读 */
@@ -1224,6 +1246,10 @@ int fs_rmdir(const char *name) {
         if (!*p) return -1;
     }
     if (fs_check_parent_write(full) != 0) return -2;
+    if (task_directory_claimed(0)) {
+        uint32_t directory = fs_directory_identity(full);
+        if (directory && task_directory_claimed(directory)) return -1;
+    }
     if (fs_type_cur == FS_EXFAT) return exfat_rmdir(full);
     if (fs_is_fat()) return fat_rmdir(full);
     if (fs_is_ro()) {
@@ -1232,6 +1258,13 @@ int fs_rmdir(const char *name) {
         return ro_rmdir(abs);
     }
     return -1;
+}
+
+int fs_rmdir(const char *name) {
+    fs_operation_lock();
+    int result = fs_rmdir_locked(name);
+    fs_operation_unlock();
+    return result;
 }
 
 const char *fs_cwd_path(void) {

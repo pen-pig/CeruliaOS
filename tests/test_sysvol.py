@@ -198,6 +198,16 @@ def case_sysvol():
         ok, out = run_cmd(qmp, serial, "exec HELLO.ELF", "exited with code 42")
         results.append(("exec HELLO.ELF still works (case-insensitive)", ok))
 
+        ok, out = run_cmd(qmp, serial, "exec forktest spawn-test",
+                          "exited with code 0")
+        spawn_ok = (ok and "spawn argv ok" in out and
+                    "spawn mapped pipes ok" in out and "spawn local stream ok" in out and
+                    "spawn transferred pipe rights ok" in out and
+                    "spawn transferred readonly shared memory ok" in out)
+        results.append(("native spawn preserves argv and maps only requested IPC", spawn_ok))
+        if not spawn_ok:
+            print("  spawn test out: " + out)
+
         # 7) 写 /bin 必须被拒
         ok, out = run_cmd(qmp, serial, "write /bin/x hi", "failed to write file")
         results.append(("write to /bin rejected", ok))

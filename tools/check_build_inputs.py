@@ -280,8 +280,16 @@ def missing_inputs(files: DiskInputs | GitInputs, edges: dict[str, Edge], target
                 if source == "user/ozone_port/cerulia_software_canvas.h" and raw in (
                         "base/memory/weak_ptr.h", "ui/gfx/native_ui_types.h"):
                     continue
-                require((path((directory / raw).as_posix()), path(f"{search_root}/{raw}")),
-                        source, recurse=True)
+                local = path((directory / raw).as_posix())
+                if local in edges or files.exists(local):
+                    require((local,), source, recurse=True)
+                    continue
+                try:
+                    fallback = path(f"{search_root}/{raw}")
+                except ValueError:
+                    require((local,), source, recurse=True)
+                else:
+                    require((local, fallback), source, recurse=True)
         if source.startswith(("boot/", "kernel/", "user/", "uefi/")) and src.suffix in (".asm", ".inc"):
             for op, raw in ASM_INPUT.findall(files.read(source)):
                 require((path(raw),), source, recurse=op.lower() == "%include")

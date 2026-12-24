@@ -724,6 +724,12 @@ int ext4_set_perm(const char *path, uint16_t mode, uint16_t uid, uint16_t gid) {
 }
 
 /* ---------- 对外 API ---------- */
+uint32_t ext4_directory_identity(const char *path) {
+    int is_dir = 0;
+    uint32_t inode = e4_resolve(path, &is_dir, 0, 0);
+    return is_dir ? inode : 0;
+}
+
 int ext4_is_dir(const char *path) {
     int is_dir;
     if (e4_resolve(path, &is_dir, 0, 0) == 0) return -1;

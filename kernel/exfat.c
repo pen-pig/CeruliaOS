@@ -1434,6 +1434,19 @@ uint32_t exfat_get_file_size(const char *name) {
     return *((uint32_t*)(entry + EXFAT_MERGED_SIZE_OFF));
 }
 
+uint32_t exfat_directory_identity(const char *path) {
+    uint32_t parent;
+    char leaf[128];
+    uint8_t entry[1024];
+    if (exfat_resolve_leaf(path, &parent, leaf, sizeof(leaf)) ||
+        exfat_find_entry(parent, leaf, entry) < 0 ||
+        !(entry[1] & EXFAT_ATTR_DIRECTORY)) return 0;
+    const uint8_t *p = entry + EXFAT_MERGED_CLUSTER_OFF;
+    uint32_t cluster = (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+                       (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+    return cluster >= 2 && cluster < exfat_info.cluster_count + 2u ? cluster : 0;
+}
+
 int exfat_stat(const char *name, uint32_t *size, uint8_t *is_dir) {
     if (!exfat_ready || name == 0 || size == 0 || is_dir == 0) return -1;
 

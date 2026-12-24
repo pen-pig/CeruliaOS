@@ -1,4 +1,5 @@
 """Exercise the real build contract and disk packaging without shipping a fake Chromium."""
+import json
 from pathlib import Path
 import shutil
 import struct
@@ -189,7 +190,7 @@ class ChromiumBuildTests(unittest.TestCase):
             browser = source / "chrome"
             browser.write_bytes(make_elf())
             (source / "build.ninja").touch()
-            for name in ("chrome_100_percent.pak", "icudtl.dat", "v8_context_snapshot.bin"):
+            for name in ("chrome_100_percent.pak", "icudtl.dat", "snapshot_blob.bin"):
                 (source / name).write_bytes(b"fixture")
             (source / "resources.pak").write_bytes(b"test-asset")
             (source / "locales").mkdir()
@@ -245,6 +246,30 @@ class ChromiumBuildTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     native.gen_exfat(str(disk), files=[(n, b"x") for n in paths])
             self.assertFalse(disk.exists())
+
+    def test_reuse_wsl_package_without_original_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            disk = output / native.DATA_DISK
+            disk.write_bytes(b"fixture")
+            (output / native.MANIFEST).write_text(json.dumps({
+                "build_dir": "/nonexistent/wsl/build",
+                "disk_sha256": native.hash_file(disk),
+            }), encoding="utf-8")
+            image = output / "os-image.bin"
+            image.touch()
+            argv = ["build_chromium_native", "--run-package", "--out-dir",
+                    str(output), "--image", str(image)]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(native.ezos_env, "qemu_exe", return_value="qemu"), \
+                    patch.object(native.subprocess, "call", return_value=0) as launch:
+                self.assertEqual(native.main(), 0)
+                self.assertIn(f"format=raw,file={disk},snapshot=on",
+                              launch.call_args.args[0])
+                disk.write_bytes(b"corruption")
+                with self.assertRaises(SystemExit):
+                    native.main()
+                launch.assert_called_once()
 
 
 if __name__ == "__main__":

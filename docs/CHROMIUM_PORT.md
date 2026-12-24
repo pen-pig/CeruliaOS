@@ -2,6 +2,12 @@
 
 目标是在 CeruliaOS 内运行 Chromium 的渲染器、JavaScript 和网络路径；由 Windows、代理或远程浏览器渲染不算。保留现有 Browser 作为轻量阅读入口；不把它的阅读模式通过视为现代网站可用。
 
+## 持续修复与结束条件
+
+- **一轮编译出了结果不是结束条件。** 构建失败时直接读最新日志、按根因成批修复，再运行完整 `chrome` 目标。错误减少只是进展，不要每轮停下来汇报或等待用户确认。
+- 完整链接成功后，继续打包并在 CeruliaOS 内验证：从桌面打开 Chromium 本体、操作窗口、加载网页。链接成功、生成 ELF 或启动探针都不能代替这项验收；验收失败则继续修复和复测。
+- 只有完成验收，或遇到确实无法自行恢复、需要用户介入的阻塞，才停下来汇报；暂停时必须说清尚未验证的项目，不把未完成写成完成。
+
 ## 桌面快捷方式与 CI
 
 - 默认 `build_and_test.bat`、`build_and_test_ninja.bat`（含 build-only 和 VMware），以及 `build_and_test.sh`，都会先检查原生 Chromium GN 构建入口，再调用与 CI 相同的 `tools/build_chromium_port.py` 编译现有组件。未配置原生 GN 时脚本明确提示未构建浏览器，普通系统构建仍可继续。若明确只想构建系统，可设置 `EZOS_SKIP_CHROMIUM=1`。
@@ -12,7 +18,7 @@
 ### 完整 Chromium 构建与 CI
 
 - **Linux / WSL**：`CHROMIUM_SRC=/绝对路径/到/chromium/src EZOS_CHROMIUM_JOBS=8 bash build_and_test.sh chromium-build`。已有构建图会续编；没有则准备固定版本源码和 SDK 后再编译。Root-only WSL 同前，加 `CERULIA_ALLOW_ROOT=1`。此模式只编译完整 `chrome` 并打包，不启动 QEMU。原有 `chromium` 模式在此基础上构建系统并尝试启动。普通模式也会使用配置好的 Chromium 源码；需要强制要求浏览器时用 `EZOS_REQUIRE_CHROMIUM=1`。
-- **Windows**：`build_and_test.bat chromium-build` 接受 `EZOS_CHROMIUM_OUT` 所指的 Windows 宿主原生 GN 输出（或由 `CHROMIUM_SRC` 推导路径）；Windows Ninja 不能读取 WSL 生成的图，WSL 工作区用上述 Bash 入口。
+- **Windows**：`EZOS_CHROMIUM_OUT` 指向 Windows 宿主的原生 GN 输出时，脚本会增量编译并打包。对于已编译的 WSL 输出，可设置 `EZOS_CHROMIUM_WSL_OUT=/绝对路径/到/out/Cerulia` 和可选的 `EZOS_CHROMIUM_WSL_DISTRO`（例如 `Ubuntu-24.04`），再运行 `build_and_test.bat`：脚本在 WSL 内打包，随后由 Windows 启动 QEMU，不用 Windows Ninja 打开 WSL 构建图。若没有配置输出但已有 `dist/chromium` 中的测试盘和清单，默认入口会校验并挂载该盘。两种路径都不会覆盖普通 `disk.vhd`；`chromium-build` 只准备/校验测试盘，不启动 QEMU。
 - **GitHub Actions**：`Full native Chromium` 在 main 推送或手动触发时单独运行，默认未启用，不替代轻量组件 CI。[标准托管 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) 的磁盘小于 [Chromium 的建议](https://chromium.googlesource.com/chromium/src/+/main/docs/linux/build_instructions.md)。如要启用，在 Actions Variables 设 `CERULIA_CHROMIUM_RUNNER` 为专用大容量 Linux runner 标签，`CERULIA_CHROMIUM_SRC` 为已同步固定版本与依赖的专用源码绝对路径，`CERULIA_CHROMIUM_SDK` 为独立 SDK 绝对路径。`CERULIA_CHROMIUM_JOBS` 可选，默认 8。CI 会重建 SDK、重新生成 GN 图并跑完整 `chrome`，而不是接受旧产物；仅在成功链接并通过原生 ELF 打包检查后上传测试盘与清单。当前 job 不做客体浏览器启动验收。
 - 不要把日常电脑或携带个人凭据的机器注册为公共仓库的自托管 runner。使用隔离且仅信任该工作流的构建环境；GitHub 有[自托管 runner 安全说明](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。
 
@@ -31,6 +37,8 @@ python3 tests/test_libcxx_threads.py --poll --elf temp/chromium/bin/POLL.ELF --i
 
 ### build_and_test 的原生 Chromium 入口
 
+正式构建产物是 `dist/chromium/chromium.vhd` 与同目录的 `native-build.json`，不放在 `temp`。要把它和系统 BIOS/UEFI 镜像放入同一个发布 ZIP，在系统镜像准备好后运行 `python ci/package_release.py v版本号 --with-chromium`（例如 `v0.0.0-local-chromium`）；打包前会校验 Chromium 盘的 SHA-256。解压后运行 `setup_and_run.bat chromium` 或 `bash setup_and_run.sh chromium` 挂载 Chromium 数据盘；不加参数仍用普通数据盘。Chromium 数据盘不是单独可启动的系统镜像，也不会覆盖普通数据盘。
+
 将 **Cerulia 原生 GN 输出目录**设为 `EZOS_CHROMIUM_OUT`。它须含 `build.ninja`，并在 `args.gn` 明确设置 `target_os = "cerulia"`、`target_cpu = "x86"`、`is_component_build = false`。固定版本的 `//chrome:chrome` 已能为这一目标生成构建图；这不代表浏览器已经完成链接或能启动。
 
 WSL 上可用同一个入口先检查、再从现有输出续编译。以下命令均从 **CeruliaOS 仓库**运行；第二个参数是独立的 Chromium 源码目录，不是 CeruliaOS 仓库。
@@ -44,6 +52,9 @@ export GOPROXY=off GOTOOLCHAIN=local
 bash tools/build_chromium_wsl.sh check "$CHROMIUM_SRC"
 bash tools/build_chromium_wsl.sh build "$CHROMIUM_SRC"
 ```
+
+WSL 原生入口默认 `-j10`，可用 `EZOS_CHROMIUM_JOBS=8` 降低负载。Cerulia 目标 C/C++ 与 Rust GN 常规优化配置用 `-O1` / `-Copt-level=1`，不改变宿主工具链。SDK 在 PATH 找到 ccache 时缓存目标 C/C++ 编译（不含 Rust 和链接），优先使用显式设置的 `CCACHE_DIR`，否则共享可写的 `/aosp/.ccache`；没有该目录时使用 ccache 自身的配置。SDK 不调整共享缓存配额；可用 `CERULIA_USE_CCACHE=0` 关闭。首次切换优化等级需要重编目标对象。已有 SDK 若没有新包装器，使用 `prepare-build` 更新。
+
 
 如果检查确认固定版本源码已备齐，但没有 Cerulia 构建图或 SDK 已删除，改用 `prepare-build`。它仅允许已匹配补丁或原始固定版本，拒绝覆盖不同的 `args.gn`，不替你拉取 Chromium。优先用拥有源码目录的普通用户。若 WSL 只使用 root，可在确认源码和构建工具可信的前提下，为单次编译命令加前缀 `CERULIA_ALLOW_ROOT=1`；脚本不会改用户、权限或 SSH 配置。
 
@@ -72,7 +83,7 @@ taskset -c 0 python3 tools/build_chromium_native.py --require
 设置后，默认脚本运行低优先级 `ninja -j1 chrome`。目标必须是用 Cerulia 启动代码链接的静态 i386 ELF，并将 `user/chromium_abi_note.S` 编译为目标对象，直接交给最终链接。仓库的 `user/user.ld` 保留该 note 并输出 `PT_NOTE`；打包器不会给宿主浏览器补标记。默认查找 `chrome`，可用 `EZOS_CHROMIUM_ELF` 指定 GN 目录内的相对文件名。ABI 标记和 ELF 检查是打包门槛，不等于运行或安全认证。
 
 - 仅当固定版原生 Chromium **已完成构建**，且只清掉了 `temp` 时，可在同一环境运行 `python3 tools/build_chromium_native.py --build-dir "$CHROMIUM_SRC/out/Cerulia" --package-only`。此命令从现有 ELF 和资源重建测试盘，不调用 Ninja、不检查源码是否有更新、不启动虚拟机。没有 ELF 或缺少启动资源时应先续编。打包和 `--run` 使用相同的构建目录和路径格式。
-- `build_and_test.bat chromium` 或 `./build_and_test.sh chromium`：无原生配置时直接报错；有构建产物时将其放到独立 `temp/chromium/native/chromium-test.vhd` 的 `/CHROMIUM.ELF`，并附带根目录的 `.pak`、ICU、快照和 `locales/*.pak` 语言包（保留目录层级）。在 QEMU 用临时写入层启动这份数据盘，登录 root 后点桌面图标。不会改写普通 `disk.vhd` 或 VMware 的用户盘。资源清单记录每个文件的 SHA256；输入被替换后旧测试盘不会通过复用检查。不递归拷贝任意 GN 构建目录。
+- `build_and_test.bat chromium` 或 `./build_and_test.sh chromium`：没有原生配置也没有已打包数据盘时直接报错；有构建产物时将其放到独立 `dist/chromium/chromium.vhd` 的 `/CHROMIUM.ELF`，并附带根目录的 `.pak`、ICU、快照和 `locales/*.pak` 语言包（保留目录层级）。在 QEMU 用临时写入层启动这份数据盘，登录 root 后点桌面图标。不会改写普通 `disk.vhd` 或 VMware 的用户盘。资源清单记录每个文件的 SHA256；输入被替换后旧测试盘不会通过复用检查。不递归拷贝任意 GN 构建目录。
 - 默认运行在成功构建原生目标后也会启动挂载测试盘的 QEMU；没有配置时仍用普通系统/用户盘。build-only 和 Windows VMware 模式生成测试盘但不改变原来的系统/用户盘。物理 USB 镜像不会自动混入未验收的浏览器。
 - Windows 系统 Ninja 构建默认两项并行；可用 `EZOS_BUILD_JOBS=1` 进一步降速。原生 Chromium Ninja 默认单路。允许更多并行时可将上面最后一行改成 `EZOS_CHROMIUM_JOBS=8 taskset -c 0-7 python3 tools/build_chromium_native.py --require`（需要可用的 CPU 0–7）。仍只启动一个低优先级 Ninja，不能同时在同一个输出目录启动其他构建。
 
@@ -250,6 +261,10 @@ python3 tests/test_libcxx_threads.py --elf temp/libcxx-native/STDTHRD.ELF \
 ```
 
 生成器用归档重新链接探针，客体测试覆盖 `std::thread` 启动/汇合、互斥和递归互斥、条件变量通知/超时、`std::call_once`、休眠和 TLS 析构。新内核通过 `RUNTIME_CAP_THREAD_GROUP` 支持在工作线程中创建、汇合同一进程的其他线程。分离线程在下一次创建、汇合或分离时以非阻塞方式收集，确认已离开用户栈后才复用；进程退出时由内核统一回收。工作线程仍受文件和网络调用限制。
+
+本地双向流支持工作线程非阻塞收发，端点创建、关闭和传给子进程仍由进程主线程负责。原生事件层支持本地流的水平触发与 `EPOLLONESHOT`，通过内核端点身份避免 fd 数字复用时把旧监听套用到新端点；目前用短周期复查就绪状态，不是内核事件通知。
+
+运行中的 `SCM_RIGHTS` 目前只允许主线程在本地流上传递单向管道端点和显式导出的共享内存描述符，每个方向最多缓冲一组、每组最多四个描述符。接收方必须有空闲槽位；空间不足时保留关联字节及其描述符供重试。只读共享内存描述符不能被映射为可写。收到的共享内存目前只支持整段共享映射；本地流和普通文件尚不能作为附件传递。这些测试不等于 Chromium 完整 Mojo IPC、渲染器启动或沙箱已可用。
 
 三参数 GN SDK 还实现 Chromium 使用的进程内 pthread、条件变量和无名信号量子集，和 libc++ 共享线程及 TLS 键。以下回归需先完成上面的 GN 配置；单独运行，不与 `chrome` 同时构建。它链接固定版本的 PartitionAlloc 页分配器、Skia 信号量对象、libc++ 和 libc++abi，不是浏览器程序。
 

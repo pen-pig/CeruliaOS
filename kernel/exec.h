@@ -14,6 +14,7 @@
 #define EXEC_H
 
 #include "types.h"
+#include "../user/runtime_abi.h"
 
 struct web_ipc;
 int exec_webjs(struct web_ipc *ipc,int *out_pid);
@@ -44,5 +45,10 @@ int exec_file(const char *name, const char *args, const char **why);
  * 收割退出的子进程，否则其 ZOMBIE 会占着 MAX_TASKS 的槽位。
  */
 int exec_file_bg(const char *name, const char *args, int *out_pid);
+
+/* Kernel-owned snapshots supplied by SYS_PROCESS_SPAWN. */
+int exec_file_vector(const char *name, const char *argv_bytes,
+                     uint32_t argv_len, const runtime_spawn_fd_t *map,
+                     uint32_t map_count, int *out_pid);
 
 #endif

@@ -6,6 +6,17 @@
 #include <sys/random.h>
 #include <unistd.h>
 #include "runtime_sync.h"
+#include <sys/utsname.h>
+#include "../../kernel/version.h"
+
+int uname(struct utsname *out) {
+    if (!out) { errno = EFAULT; return -1; }
+    memset(out, 0, sizeof(*out));
+    memcpy(out->sysname, "CeruliaOS", sizeof("CeruliaOS"));
+    memcpy(out->release, EZOS_VERSION, sizeof(EZOS_VERSION));
+    memcpy(out->machine, "i686", sizeof("i686"));
+    return 0;
+}
 
 static runtime_account_t session;
 

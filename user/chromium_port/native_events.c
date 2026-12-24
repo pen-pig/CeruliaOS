@@ -1,6 +1,5 @@
 // Process-local event descriptors for Chromium's UI and IO MessagePumpEpoll.
-// Kernel fds still use Cerulia read/write/close. Socket/pipe readiness needs a
-// separate kernel wait source: never claim those descriptors are ready here.
+// Kernel fds use Cerulia read/write/close and local IPC readiness snapshots.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -14,13 +13,69 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include "runtime_abi.h"
 #include "runtime_sync.h"
 #include "native_assets.h"
+#include <sys/uio.h>
+
+/* Socket descriptors occupy a disjoint high range; route them to the
+ * SYS_SOCKCALL wrappers instead of the event descriptor table. */
+int cerulia_socket_is_fd(int fd);
+int cerulia_socket_close(int fd);
+ssize_t cerulia_socket_recv(int fd, void *buf, size_t len);
+ssize_t cerulia_socket_send(int fd, const void *buf, size_t len);
+
+int pipe(int fds[2]) {
+    if (!fds) { errno = EFAULT; return -1; }
+    // The kernel currently keeps ordinary file tables on the leader.
+    if (cerulia_call3(SYS_GETTID, 0, 0, 0) != cerulia_call3(45u, 0, 0, 0)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    if (cerulia_call3(42u, (uintptr_t)fds, 0, 0) < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    return 0;
+}
+
+// Gather into one write to preserve stream ordering and partial-write semantics.
+ssize_t writev(int fd, const struct iovec *iov, int count) {
+    if (count < 0 || count > IOV_MAX) { errno = EINVAL; return -1; }
+    if (count && !iov) { errno = EFAULT; return -1; }
+    size_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len > (size_t)SSIZE_MAX - total) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (iov[i].iov_len && !iov[i].iov_base) { errno = EFAULT; return -1; }
+        total += iov[i].iov_len;
+    }
+    if (!total) return write(fd, "", 0);
+    if (count == 1) return write(fd, iov[0].iov_base, total);
+    char *data = malloc(total);
+    if (!data) { errno = ENOMEM; return -1; }
+    size_t offset = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!iov[i].iov_len) continue;
+        memcpy(data + offset, iov[i].iov_base, iov[i].iov_len);
+        offset += iov[i].iov_len;
+    }
+    ssize_t result = write(fd, data, total);
+    int saved = errno;
+    free(data);
+    if (result < 0) errno = saved;
+    return result;
+}
 
 typedef struct descriptor descriptor;
 typedef struct watch {
     struct watch *next;
     descriptor *source;
+    int stream_fd;
+    uint32_t stream_identity;
+    int armed;
     struct epoll_event interest;
 } watch;
 
@@ -97,7 +152,16 @@ static void remove_watch(watch **link) {
 
 static int kernel_io(unsigned operation, int fd, const void *buf, size_t count) {
     int result = cerulia_call3(operation, fd, (uintptr_t)buf, count);
-    if (result < 0) errno = EBADF;
+    if (result == -1 && (operation == 0 || operation == 1) &&
+        cerulia_call3(SYS_GETTID, 0, 0, 0) != getpid()) {
+        result = cerulia_call3(operation ? SYS_LOCAL_STREAM_TRY_WRITE :
+                               SYS_LOCAL_STREAM_TRY_READ, fd, (uintptr_t)buf, count);
+    }
+    if (result < 0) {
+        errno = result == RUNTIME_STREAM_AGAIN ? EAGAIN :
+            result == RUNTIME_STREAM_BROKEN_PIPE ? EPIPE : EBADF;
+        return -1;
+    }
     return result;
 }
 
@@ -135,6 +199,7 @@ int open(const char *name, int flags, ...) {
 }
 
 int close(int fd) {
+    if (cerulia_socket_is_fd(fd)) return cerulia_socket_close(fd);
     if (is_asset(fd)) return asset_close(fd);
     uint32_t bit = random_bit(fd);
     if (bit) {
@@ -191,6 +256,7 @@ static ssize_t transfer(int fd, void *out, const void *in, size_t size) {
 }
 
 ssize_t read(int fd, void *buf, size_t size) {
+    if (cerulia_socket_is_fd(fd)) return cerulia_socket_recv(fd, buf, size);
     if (is_asset(fd)) return asset_read(fd, buf, size, -1);
     uint32_t bit = random_bit(fd);
     if (bit) {
@@ -204,6 +270,7 @@ ssize_t read(int fd, void *buf, size_t size) {
 }
 
 ssize_t write(int fd, const void *buf, size_t size) {
+    if (cerulia_socket_is_fd(fd)) return cerulia_socket_send(fd, buf, size);
     if (fd < FIRST_EVENT) return kernel_io(1, fd, buf, size);
     if (!buf) { errno = EFAULT; return -1; }
     return transfer(fd, NULL, buf, size);
@@ -212,10 +279,23 @@ ssize_t write(int fd, const void *buf, size_t size) {
 int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
     lock();
     descriptor *q = lookup(epfd), *d = lookup(fd);
-    if (!q || !d) return finish(-1, EBADF);
-    if (!q->is_queue || d->is_queue) return finish(-1, EINVAL);
+    runtime_stream_state_t stream = {0};
+    if (!q) return finish(-1, EBADF);
+    if (!d && (fd < 0 || fd >= FIRST_EVENT ||
+               cerulia_call3(SYS_LOCAL_STREAM_STATE, fd, (uintptr_t)&stream, 0)))
+        return finish(-1, EBADF);
+    if (!q->is_queue || (d && d->is_queue)) return finish(-1, EINVAL);
     watch **link = &q->head;
-    while (*link && (*link)->source != d) link = &(*link)->next;
+    while (*link) {
+        watch *w = *link;
+        if (d && w->source == d) break;
+        if (!d && !w->source && w->stream_fd == fd) {
+            if (w->stream_identity == stream.identity) break;
+            remove_watch(link);
+            continue;
+        }
+        link = &w->next;
+    }
     if (op == EPOLL_CTL_DEL) {
         if (!*link) return finish(-1, ENOENT);
         remove_watch(link);
@@ -230,10 +310,13 @@ int epoll_ctl(int epfd, int op, int fd, struct epoll_event *event) {
             *link = calloc(1, sizeof(watch));
             if (!*link) return finish(-1, ENOMEM);
             (*link)->source = d;
+            (*link)->stream_fd = fd;
+            (*link)->stream_identity = stream.identity;
         } else if (!*link) {
             return finish(-1, ENOENT);
         }
         (*link)->interest = *event;
+        (*link)->armed = 1;
     }
     notify();
     return finish(0, 0);
@@ -243,24 +326,48 @@ static int ready(descriptor *d) {
     return (d->counter ? POLLIN : 0) | (d->counter < UINT64_MAX - 1 ? POLLOUT : 0);
 }
 
-// Called under gate. Only eventfds can be registered, so this scan is
-// nonrecursive. A poll must not rotate watches or disarm EPOLLONESHOT.
-static int queue_ready(const descriptor *q) {
-    for (const watch *w = q->head; w; w = w->next)
-        if (w->interest.events & ready(w->source)) return POLLIN;
+static uint32_t watch_ready(const watch *w, int *poll_kernel_ipc, int *expired) {
+    if (!w->armed) return 0;
+    if (w->source) return w->interest.events & ready(w->source);
+    runtime_stream_state_t s;
+    if (cerulia_call3(SYS_LOCAL_STREAM_STATE, w->stream_fd, (uintptr_t)&s, 0) ||
+        s.identity != w->stream_identity) {
+        *expired = 1;
+        return 0;
+    }
+    *poll_kernel_ipc = 1;
+    uint32_t mask = 0;
+    if (s.ready & RUNTIME_STREAM_READABLE) mask |= w->interest.events & EPOLLIN;
+    if (s.ready & RUNTIME_STREAM_WRITABLE) mask |= w->interest.events & EPOLLOUT;
+    if (s.ready & RUNTIME_STREAM_HANGUP) mask |= EPOLLHUP | (w->interest.events & EPOLLRDHUP);
+    if (s.ready & RUNTIME_STREAM_ERROR) mask |= EPOLLERR;
+    return mask;
+}
+
+// Called under gate. A poll must not rotate watches or disarm EPOLLONESHOT.
+static int queue_ready(const descriptor *q, int *poll_kernel_ipc) {
+    for (const watch *w = q->head; w; w = w->next) {
+        int expired = 0;
+        if (watch_ready(w, poll_kernel_ipc, &expired)) return POLLIN;
+    }
     return 0;
 }
 
-static int collect(descriptor *q, struct epoll_event *out, int limit) {
+static int collect(descriptor *q, struct epoll_event *out, int limit, int *poll_kernel_ipc) {
     int count = 0;
     watch **link = &q->head;
     while (*link && count < limit) {
         watch *w = *link;
-        uint32_t mask = w->interest.events & ready(w->source);
+        int expired = 0;
+        uint32_t mask = watch_ready(w, poll_kernel_ipc, &expired);
+        if (expired) {
+            remove_watch(link);
+            continue;
+        }
         if (mask) {
             out[count] = w->interest;
             out[count++].events = mask;
-            if (w->interest.events & EPOLLONESHOT) w->interest.events = 0;
+            if (w->interest.events & EPOLLONESHOT) w->armed = 0;
         }
         link = &w->next;
     }
@@ -286,28 +393,56 @@ static int wait_events(int epfd, struct epoll_event *out, int limit,
     lock();
     for (;;) {
         int count = 0;
+        int poll_kernel_ipc = 0;
         if (out) {
             descriptor *q = lookup(epfd);
             if (!q) return finish(-1, EBADF);
             if (!q->is_queue) return finish(-1, EINVAL);
-            count = collect(q, out, limit);
+            count = collect(q, out, limit, &poll_kernel_ipc);
         } else {
             for (nfds_t i = 0; i < n; ++i) {
                 struct pollfd *p = &fds[i];
                 p->revents = 0;
                 if (p->fd < 0) continue;
+                // The kernel has no socket readiness notification. Report
+                // sockets ready so the blocking SC_RECVFROM path runs.
+                if (cerulia_socket_is_fd(p->fd)) {
+                    p->revents = p->events & (POLLIN | POLLOUT);
+                    count += p->revents != 0;
+                    continue;
+                }
+                if (p->fd < FIRST_EVENT) {
+                    int mask = cerulia_call3(SYS_LOCAL_STREAM_READY, p->fd, 0, 0);
+                    if (mask >= 0) {
+                        poll_kernel_ipc = 1;
+                        if (mask & RUNTIME_STREAM_READABLE) p->revents |= p->events & POLLIN;
+                        if (mask & RUNTIME_STREAM_WRITABLE) p->revents |= p->events & POLLOUT;
+                        if (mask & RUNTIME_STREAM_HANGUP) p->revents |= POLLHUP;
+                        if (mask & RUNTIME_STREAM_ERROR) p->revents |= POLLERR;
+                        count += p->revents != 0;
+                        continue;
+                    }
+                }
                 descriptor *d = lookup(p->fd);
                 if (!d) p->revents = POLLNVAL;
-                else if (d->is_queue) p->revents = p->events & queue_ready(d);
+                else if (d->is_queue) p->revents = p->events & queue_ready(d, &poll_kernel_ipc);
                 else p->revents = p->events & ready(d);
                 count += p->revents != 0;
             }
         }
         if (count || !timeout) return finish(count, 0);
-        int rc = timeout < 0 ? cerulia_cond_wait(&changed, &gate)
-                             : cerulia_cond_wait_until(&changed, &gate, deadline);
+        uint64_t wake = deadline;
+        if (poll_kernel_ipc) {
+            uint64_t now;
+            if (cerulia_monotonic_ms(&now)) return finish(-1, EIO);
+            if (timeout > 0 && now >= deadline) return finish(0, 0);
+            if (timeout < 0 || now + 5u < wake) wake = now + 5u;
+        }
+        int rc = timeout < 0 && !poll_kernel_ipc
+            ? cerulia_cond_wait(&changed, &gate)
+            : cerulia_cond_wait_until(&changed, &gate, wake);
         if (rc < 0) return finish(-1, EIO);
-        if (rc == CERULIA_TIMED_OUT) timeout = 0; // final check under lock
+        if (rc == CERULIA_TIMED_OUT && !poll_kernel_ipc) timeout = 0;
     }
 }
 

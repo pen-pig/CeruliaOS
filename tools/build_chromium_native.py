@@ -20,11 +20,12 @@ NOTE_TYPE = 0x43524301
 NOTE_NAME = b"Cerulia\0"
 NOTE_DESC = b"Chromium-i686-v1\0"
 GUEST_NAME = "CHROMIUM.ELF"
-DATA_DISK = "chromium-test.vhd"
+DATA_DISK = "chromium.vhd"
 MANIFEST = "native-build.json"
+DEFAULT_PACKAGE_DIR = ROOT / "dist/chromium"
 # Required by the pinned desktop GN target (external ICU and V8 snapshot).
 STARTUP_ASSETS = ("resources.pak", "chrome_100_percent.pak", "icudtl.dat",
-                  "v8_context_snapshot.bin", "locales/en-US.pak")
+                  "locales/en-US.pak")
 
 
 def hash_file(path):
@@ -161,6 +162,11 @@ def package(build_dir, output, binary):
     image = browser.read_bytes()
     verify_chromium(image)
     assets = asset_names(build_dir)
+    # Cerulia currently uses the standard V8 startup snapshot, without the
+    # optional prebuilt Blink context snapshot.
+    if not any(name in assets and bounded_file(build_dir, name).stat().st_size
+               for name in ("snapshot_blob.bin", "v8_context_snapshot.bin")):
+        raise ValueError("missing or empty V8 startup snapshot")
     for name in STARTUP_ASSETS:
         if name not in assets or not bounded_file(build_dir, name).stat().st_size:
             raise ValueError(f"missing or empty Chromium startup asset: {name}")
@@ -194,16 +200,27 @@ def package(build_dir, output, binary):
     print(f"[Chromium native] Verified native layout; packaged {output / DATA_DISK}", flush=True)
 
 
-def run_qemu(build_dir, output, image, binary):
+def verify_package(output):
+    """Validate the generated disk without needing its original GN checkout."""
     record = json.loads((output / MANIFEST).read_text(encoding="utf-8"))
     disk = output / DATA_DISK
-    if (not isinstance(record, dict) or record.get("build_dir") != str(build_dir) or
+    if (not isinstance(record, dict) or record.get("disk_sha256") != hash_file(disk)):
+        raise ValueError("Chromium package does not match its manifest; repackage it first")
+    return record, disk
+
+
+def run_qemu(build_dir, output, image, binary):
+    record, disk = verify_package(output)
+    if (record.get("build_dir") != str(build_dir) or
         record.get("args_sha256") != hash_file(build_dir / "args.gn") or
         record.get("elf_sha256") != hash_file(bounded_file(build_dir, binary)) or
         record.get("assets_sha256") != {n: hash_file(bounded_file(build_dir, n))
-                                        for n in asset_names(build_dir)} or
-        record.get("disk_sha256") != hash_file(disk)):
+                                        for n in asset_names(build_dir)}):
         raise ValueError("Chromium package does not match the configured build; rebuild it first")
+    return boot_package(disk, image)
+
+
+def boot_package(disk, image):
     if not image.is_file():
         raise ValueError(f"system image not found: {image}")
     print("[Chromium native] Test disk is temporary in QEMU; sign in as root and open Chromium.", flush=True)
@@ -218,7 +235,7 @@ def run_qemu(build_dir, output, image, binary):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--build-dir", type=Path, default=os.environ.get("EZOS_CHROMIUM_OUT") or None)
-    p.add_argument("--out-dir", type=Path, default=ROOT / "temp/chromium/native")
+    p.add_argument("--out-dir", type=Path, default=DEFAULT_PACKAGE_DIR)
     p.add_argument("--binary", default=os.environ.get("EZOS_CHROMIUM_ELF") or "chrome")
     p.add_argument("--ninja", default=os.environ.get("EZOS_CHROMIUM_NINJA"))
     p.add_argument("--require", action="store_true")
@@ -226,9 +243,23 @@ def main():
     mode.add_argument("--package-only", action="store_true",
                       help="recreate the test disk from a completed native build without running Ninja")
     mode.add_argument("--run", action="store_true", help="boot the verified package in a disposable QEMU overlay")
+    mode.add_argument("--run-package", action="store_true",
+                      help="boot a disk packaged earlier, even if its GN output is on another host")
+    mode.add_argument("--check-package", action="store_true",
+                      help="verify a disk packaged earlier without starting QEMU")
     mode.add_argument("--dry-run", action="store_true", help="check the configured Ninja graph without compiling or packaging")
     p.add_argument("--image", type=Path, default=ROOT / "os-image.bin")
     args = p.parse_args()
+    output = args.out_dir.resolve()
+    if args.run_package or args.check_package:
+        try:
+            _, disk = verify_package(output)
+            if args.run_package:
+                return boot_package(disk, args.image.resolve())
+            print(f"[Chromium native] Verified existing package: {disk}", flush=True)
+            return 0
+        except (OSError, ValueError) as exc:
+            p.exit(1, f"[Chromium native] {exc}\n")
     if args.build_dir is None:
         message = "[Chromium native] No Cerulia GN build configured (EZOS_CHROMIUM_OUT); no browser built."
         if args.require or args.run or args.dry_run or args.package_only:
@@ -236,7 +267,6 @@ def main():
         print(message, flush=True)
         return 0
     build_dir = args.build_dir.resolve()
-    output = args.out_dir.resolve()
     try:
         verify_config(build_dir)
         if args.run:

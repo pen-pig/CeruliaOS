@@ -10,6 +10,7 @@
 #include "panic.h"
 #include "task.h"
 #include "fd.h"
+#include "exec.h"
 #include "fs.h"
 #include "net.h"
 #include "webipc.h"
@@ -181,7 +182,8 @@ static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
 
     task_t *owner = cur && cur->thread_owner ? cur->thread_owner : cur;
     if (cur && cur->thread_owner) {
-        /* Workers borrow memory but not mutable kernel fd/socket state.
+        /* Workers borrow memory but not mutable kernel descriptor tables.
+         * Non-sleeping connected IPC is serialized with leader close.
          * File reads drain before task_drop_workers cancels waits and joins. */
         switch (num) {
         case SYS_RUNTIME_CAPS: case SYS_TLS_SET: case SYS_WAIT_WORD: case SYS_WAKE_WORD:
@@ -189,9 +191,14 @@ static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         case SYS_GETPID: case SYS_GETTID: case SYS_THREAD_EXIT: case SYS_EXIT: case SYS_VM_ALLOC:
         case SYS_VM_RESERVE: case SYS_VM_COMMIT: case SYS_VM_TRIM:
         case SYS_VM_RELEASE_TAIL: case SYS_VM_EDIT: case SYS_VM_ALIAS: case SYS_VM_MAP_FILE_RO: case SYS_STAT:
-        case SYS_STACK_BOUNDS: case SYS_MEMORY_INFO: case SYS_DNS_SERVERS:
+        case SYS_STACK_BOUNDS: case SYS_MEMORY_INFO: case SYS_DNS_SERVERS: case SYS_PROCESS_INFO:
+        case SYS_PROCESS_MEMORY: case SYS_SESSION_ACTIVITY: case SYS_CPU_TIME:
         case SYS_ACCOUNT_INFO: case SYS_CURRENT_DIR: case SYS_CREATE_DIR: case SYS_READDIR:
         case SYS_THREAD_CREATE: case SYS_THREAD_JOIN: case SYS_THREAD_STACK_BYTES: case SYS_THREAD_YIELD:
+        case SYS_LOCAL_STREAM_READY: case SYS_LOCAL_STREAM_TRY_READ: case SYS_LOCAL_STREAM_TRY_WRITE:
+        case SYS_LOCAL_STREAM_STATE:
+        case SYS_LOCAL_STREAM_CONTROL:
+        case SYS_VM_SHARE_INFO:
             break;
         default: return -1;
         }
@@ -206,7 +213,11 @@ static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
                      RUNTIME_CAP_REALTIME_MS | RUNTIME_CAP_VM_FILE_RO |
                      RUNTIME_CAP_VM_RELEASE_TAIL | RUNTIME_CAP_DESKTOP_SURFACE |
                      RUNTIME_CAP_STACK_BOUNDS | RUNTIME_CAP_MEMORY_INFO |
-                     RUNTIME_CAP_THREAD_GROUP | RUNTIME_CAP_VM_EDIT | RUNTIME_CAP_VM_ALIAS);
+                     RUNTIME_CAP_THREAD_GROUP | RUNTIME_CAP_VM_EDIT | RUNTIME_CAP_VM_ALIAS |
+                     RUNTIME_CAP_PROCESS_INFO | RUNTIME_CAP_PROCESS_SPAWN |
+                     RUNTIME_CAP_SPAWN_PIPE | RUNTIME_CAP_LOCAL_STREAM |
+                     RUNTIME_CAP_LOCAL_STREAM_TRY_IO | RUNTIME_CAP_LOCAL_PIPE_RIGHTS |
+                     RUNTIME_CAP_VM_SHARE_FD);
     case SYS_ACCOUNT_INFO: {
         if (a2 || a3 || !user_signed_in() ||
             !user_range_ok(a1, sizeof(runtime_account_t), 1)) return -1;
@@ -273,6 +284,91 @@ static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         runtime_memory_info_t info = {pmm_total_pages(), pmm_free_count(), PAGE_SIZE};
         us_copy((void *)a1, &info, sizeof(info));
         return 0;
+    }
+    case SYS_PROCESS_INFO: {
+        if (a3 || !user_range_ok(a2, sizeof(runtime_process_info_t), 1)) return -1;
+        runtime_process_info_t info;
+        uint64_t started_ms, cpu_ms;
+        int pid = task_process_info(owner, a1, &info.parent_pid, &started_ms, &cpu_ms);
+        if (pid <= 0) return -1;
+        info.pid = (uint32_t)pid;
+        info.started_ms = started_ms;
+        info.cpu_ms = cpu_ms;
+        us_copy((void *)a2, &info, sizeof(info));
+        return 0;
+    }
+    case SYS_CPU_TIME: {
+        if (!cur || !cur->is_user || a2 || a3 ||
+            !user_range_ok(a1, sizeof(runtime_cpu_time_t), 1)) return -1;
+        runtime_cpu_time_t snapshot;
+        cpu_sample_snapshot(&snapshot.user_ms, &snapshot.kernel_ms, &snapshot.idle_ms);
+        us_copy((void *)a1, &snapshot, sizeof(snapshot));
+        return 0;
+    }
+    case SYS_SESSION_ACTIVITY: {
+        if (!cur || !cur->is_user || a2 || a3 ||
+            !user_range_ok(a1, sizeof(runtime_session_activity_t), 1)) return -1;
+        runtime_session_activity_t state = {0};
+        state.idle_ms = session_idle_ms(&state.locked);
+        us_copy((void *)a1, &state, sizeof(state));
+        return 0;
+    }
+    case SYS_DIRECTORY_CLAIM: {
+        if (!cur || cur != owner || !cur->is_user || a2 || a3) return -1;
+        char path[256];
+        if (a1) {
+            uint32_t i = 0;
+            for (; i < sizeof(path); i++) {
+                if (a1 + i < a1 || !user_range_ok(a1 + i, 1, 0)) return -1;
+                path[i] = ((const char *)a1)[i];
+                if (!path[i]) break;
+            }
+            if (i == sizeof(path) || !i || path[0] != '/') return -1;
+        }
+        fs_operation_lock();
+        uint32_t directory = a1 ? fs_claimable_directory(path) : 0;
+        int result = a1 && !directory ? -1 : task_claim_directory(owner, directory);
+        fs_operation_unlock();
+        return result;
+    }
+    case SYS_PROCESS_MEMORY: {
+        if (a3 || !user_range_ok(a2, sizeof(runtime_process_memory_t), 1)) return -1;
+        runtime_process_memory_t info = {.bytes_per_page = PAGE_SIZE};
+        if (task_process_rss_pages(owner, a1, &info.resident_pages)) return -1;
+        us_copy((void *)a2, &info, sizeof(info));
+        return 0;
+    }
+    case SYS_PROCESS_SPAWN:
+    case SYS_PROCESS_SPAWN_PIPE: {
+        /* The leader owns process creation; do not make worker fds mutable.
+         * Validate and copy inputs before exec reaches a blocking disk read. */
+        if (!cur || !cur->is_user || cur != owner || !cur->pd_phys) return -1;
+        runtime_spawn_request_t request = {.argv_addr = a2, .argv_bytes = a3};
+        if (num == SYS_PROCESS_SPAWN_PIPE) {
+            if (a3 || !user_range_ok(a2, sizeof(request), 0)) return -1;
+            us_copy(&request, (const void *)a2, sizeof(request));
+            if (request.map_count > RUNTIME_SPAWN_MAP_MAX) return -1;
+        }
+        if (!request.argv_bytes || request.argv_bytes > RUNTIME_SPAWN_ARG_BYTES ||
+            !user_range_ok(request.argv_addr, request.argv_bytes, 0)) return -1;
+        char path[RUNTIME_SPAWN_PATH_BYTES];
+        uint32_t n = 0;
+        for (; n < sizeof(path); ++n) {
+            if (a1 + n < a1 || !user_range_ok(a1 + n, 1, 0)) return -1;
+            path[n] = *(const char *)(a1 + n);
+            if (!path[n]) break;
+        }
+        if (n == sizeof(path) || n < 2 || path[0] != '/') return -1;
+        _Static_assert(RUNTIME_SPAWN_ARG_BYTES <= PAGE_SIZE, "spawn snapshot size");
+        uint32_t snapshot = pmm_alloc_pages(1);
+        if (!snapshot) return -3;
+        us_copy((void *)snapshot, (const void *)request.argv_addr, request.argv_bytes);
+        cur->pin_low = cur->pin_high = 0;
+        int pid;
+        int rc = exec_file_vector(path, (const char *)snapshot, request.argv_bytes,
+                                  request.map, request.map_count, &pid);
+        pmm_free_pages(snapshot, 1);
+        return rc < 0 ? rc : pid;
     }
     case SYS_THREAD_YIELD:
         if (a1 || a2 || a3) return -1;
@@ -485,6 +581,93 @@ static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         if (cur == 0) return -1;
         return fd_pipe(&cur->fds, fds);
     }
+    case SYS_LOCAL_STREAM_PAIR: {
+        if (!owner || cur != owner || !cur->is_user || a3 ||
+            !user_range_ok(a1, 2u * sizeof(int), 1)) return -1;
+        int fds[2];
+        int rc = fd_local_stream_pair(&owner->fds, fds, a2);
+        if (!rc) us_copy((void *)a1, fds, sizeof(fds));
+        return rc;
+    }
+    case SYS_LOCAL_STREAM_READY:
+        if (!owner || !cur->is_user || owner->closing || a2 || a3) return -1;
+        return fd_local_stream_ready(&owner->fds, a1);
+    case SYS_LOCAL_STREAM_TRY_READ:
+    case SYS_LOCAL_STREAM_TRY_WRITE: {
+        int write = num == SYS_LOCAL_STREAM_TRY_WRITE;
+        if (!owner || !cur->is_user || owner->closing ||
+            !user_range_ok(a2, a3, !write)) return -1;
+        return fd_local_stream_try_io(&owner->fds, a1, (void *)a2, a3, write);
+    }
+    case SYS_LOCAL_STREAM_STATE: {
+        if (!owner || !cur->is_user || owner->closing || a3 ||
+            !user_range_ok(a2, sizeof(runtime_stream_state_t), 1)) return -1;
+        runtime_stream_state_t state;
+        if (fd_local_stream_state(&owner->fds, a1, &state.identity, &state.ready)) return -1;
+        us_copy((void *)a2, &state, sizeof(state));
+        return 0;
+    }
+    case SYS_LOCAL_STREAM_CONTROL:
+        if (!owner || !cur->is_user || owner->closing ||
+            (cur != owner && a2 != RUNTIME_STREAM_GET_FLAGS)) return -1;
+        return fd_local_stream_control(&owner->fds, a1, a2, a3);
+    case SYS_LOCAL_STREAM_SEND_RIGHTS:
+    case SYS_LOCAL_STREAM_RECV_RIGHTS: {
+        int recv = num == SYS_LOCAL_STREAM_RECV_RIGHTS;
+        if (!owner || !cur->is_user || cur != owner || owner->closing || a3 ||
+            !user_range_ok(a2, sizeof(runtime_stream_msg_t), recv)) return -1;
+        runtime_stream_msg_t msg;
+        us_copy(&msg, (const void *)a2, sizeof(msg));
+        if (!msg.data_bytes || msg.fd_count > RUNTIME_STREAM_MAX_RIGHTS ||
+            !user_range_ok(msg.data_addr, msg.data_bytes, recv)) return -1;
+        if (!recv)
+            return fd_local_stream_send_rights(&owner->fds, a1, (const void *)msg.data_addr,
+                                               msg.data_bytes, msg.fds, msg.fd_count);
+        /* Do not allow the byte copy to overwrite the output descriptor list. */
+        if (msg.data_addr < a2 + sizeof(msg) && a2 < msg.data_addr + msg.data_bytes)
+            return -1;
+        for (uint32_t i = 0; i < RUNTIME_STREAM_MAX_RIGHTS; ++i) msg.fds[i] = 0;
+        int rc = fd_local_stream_recv_rights(&owner->fds, a1, (void *)msg.data_addr,
+                                           msg.data_bytes, msg.fds, &msg.fd_count);
+        if (rc >= 0) us_copy((void *)a2, &msg, sizeof(msg));
+        return rc;
+    }
+    case SYS_VM_SHARE_EXPORT: {
+        if (!owner || cur != owner || !cur->is_user || owner->closing || !owner->pd_phys)
+            return -1;
+        uint32_t irq = irq_save_disable();
+        uservm_region_t cap;
+        int rc = uservm_export_share(&owner->vm, a1, a2, a3, &cap);
+        if (!rc) {
+            rc = fd_install_vm_share(&owner->fds, &cap);
+            if (rc < 0) uservm_share_drop(&cap);
+        }
+        irq_restore(irq);
+        return rc;
+    }
+    case SYS_VM_SHARE_MAP: {
+        if (!owner || cur != owner || !cur->is_user || owner->closing ||
+            !owner->pd_phys || a3) return -1;
+        uint32_t irq = irq_save_disable();
+        uservm_region_t cap;
+        int rc = fd_copy_vm_share(&owner->fds, a1, &cap);
+        if (!rc) {
+            rc = uservm_map_share(&owner->vm, owner->pd_phys, &cap, a2);
+            uservm_share_drop(&cap);
+        }
+        irq_restore(irq);
+        return rc;
+    }
+    case SYS_VM_SHARE_INFO: {
+        if (!owner || !cur->is_user || owner->closing || a3 ||
+            !user_range_ok(a2, sizeof(runtime_vm_share_info_t), 1)) return -1;
+        uservm_region_t cap;
+        if (fd_copy_vm_share(&owner->fds, a1, &cap)) return -1;
+        runtime_vm_share_info_t info = {cap.pages * PAGE_SIZE, cap.flags};
+        uservm_share_drop(&cap);
+        us_copy((void *)a2, &info, sizeof(info));
+        return 0;
+    }
     case SYS_LSEEK: {
         uint32_t fd = a1;
         int32_t offset = (int32_t)a2;
@@ -517,6 +700,13 @@ static int dispatch(uint32_t num, uint32_t a1, uint32_t a2, uint32_t a3) {
         int pid = (int)a1;
         int *status = (int *)a2;
         int options = (int)a3;
+        uint32_t parent_pid;
+        uint64_t started_ms, cpu_ms;
+        if (!owner || pid <= 0 || (options & ~WNOHANG) ||
+            (uint32_t)pid == owner->pid ||
+            task_process_info(owner, (uint32_t)pid, &parent_pid,
+                              &started_ms, &cpu_ms) != pid ||
+            parent_pid != owner->pid) return -1;
         if (status != 0 && !user_range_ok(a2, sizeof(int), 1)) return -1;
         int code = task_wait_pid_opt(pid, options);
         if (code == -1) return -1;              /* pid 不存在/已被收走 */

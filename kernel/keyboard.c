@@ -155,6 +155,7 @@ void keyboard_handler(void) {
     }
     uint8_t scancode = inb(0x60);
     kb_last_scancode = scancode;
+    if (scancode != 0xFA && scancode != 0xFE && scancode != 0xFF) session_note_input();
 
     if (scancode == 0x2A || scancode == 0x36) {       // Shift 按下
         left_shift = (scancode == 0x2A) ? 1 : left_shift;
@@ -232,6 +233,7 @@ void keyboard_handler(void) {
  */
 void keyboard_inject(int key) {
     if (key == 0) return;
+    session_note_input();
     uint32_t f = irq_save_disable();
     int next = (buffer_end + 1) % KEYBOARD_BUFFER_SIZE;
     if (next != buffer_start) {

@@ -124,7 +124,9 @@ static int stage_disk(const char *path, int from_sysvol, exec_source_t *source,
  * 共用：前者在它之后 task_wait_pid，后者直接返回让 shell 去管。
  */
 extern const uint8_t webjs_elf_start[],webjs_elf_end[];
-static int exec_spawn(const char *name,const char *args,const char **why,int *out_pid,web_ipc *web) {
+static int exec_spawn(const char *name, const char *args, uint32_t argv_len,
+                      const runtime_spawn_fd_t *map, uint32_t map_count,
+                      const char **why, int *out_pid, web_ipc *web) {
     #define FAIL(v, m) do { if (why) *why = (m); return (v); } while (0)
 
     if (name == 0 || name[0] == '\0') FAIL(-1, "missing file name");
@@ -204,15 +206,29 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
     if (tls_tp) elf_tls_populate(&img.tls, tls_tp, sphys + tls_tp - stack_base);
 
     /* ---- 4) argc / argv：argv[0] 是程序名，其后是命令行参数 ---- */
-    uint32_t uargv[EXEC_MAX_ARGV];
+    uint32_t uargv[RUNTIME_SPAWN_ARG_MAX];
     int argc = 0;
     const char *fail_argv = 0;
 
-    sp = ustack_push_str(sp, stack_base, sphys, name, x_strlen(name));
-    if (sp == 0) fail_argv = "argument list does not fit in user stack";
-    else uargv[argc++] = sp;
+    if (argv_len) {
+        for (uint32_t offset = 0; offset < argv_len; ) {
+            const char *arg = args + offset;
+            uint32_t len = x_strlen(arg);
+            sp = ustack_push_str(sp, stack_base, sphys, arg, len);
+            if (!sp) {
+                fail_argv = "argument vector does not fit in user stack";
+                break;
+            }
+            uargv[argc++] = sp;
+            offset += len + 1u;
+        }
+    } else {
+        sp = ustack_push_str(sp, stack_base, sphys, name, x_strlen(name));
+        if (!sp) fail_argv = "argument list does not fit in user stack";
+        else uargv[argc++] = sp;
+    }
 
-    if (fail_argv == 0 && args != 0) {
+    if (!argv_len && fail_argv == 0 && args != 0) {
         const char *p = args;
         while (*p != '\0' && argc < EXEC_MAX_ARGV) {
             while (*p == ' ') p++;
@@ -264,6 +280,12 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
         tp->user_stack_phys = sphys;
         tp->user_stack_pages = pages;
         tp->web = web;
+        const task_t *parent = task_current();
+        for (uint32_t i = 0; i < map_count; ++i) {
+            fd_inherit_ipc(&tp->fds, map[i].child_fd, &parent->fds, map[i].source_fd);
+            if (tp->fds.fds[map[i].child_fd].type == FD_TYPE_LOCAL_STREAM)
+                tp->fds.fds[map[i].child_fd].append = 0;
+        }
     }
 
     /* Publish directly into the caller's kernel slot before the child can
@@ -277,7 +299,7 @@ static int exec_spawn(const char *name,const char *args,const char **why,int *ou
 
 int exec_file(const char *name, const char *args, const char **why) {
     int pid;
-    int rc = exec_spawn(name, args, why, &pid,0);
+    int rc = exec_spawn(name, args, 0, 0, 0, why, &pid, 0);
     if (rc < 0) return rc;
     /* ---- 7) 阻塞等待子进程结束（wait 语义），返回它的退出码 ---- */
     panic_set_context(name);
@@ -290,9 +312,31 @@ int exec_file_bg(const char *name, const char *args, int *out_pid) {
     /* 后台启动：spawn 完立刻把 pid 交回调用方，不阻塞。
      * why 仅内部用于失败诊断，调用方通常忽略。 */
     const char *why = 0;
-    return exec_spawn(name, args, &why, out_pid,0);
+    return exec_spawn(name, args, 0, 0, 0, &why, out_pid, 0);
 }
+
+int exec_file_vector(const char *name, const char *argv_bytes,
+                     uint32_t argv_len, const runtime_spawn_fd_t *map,
+                     uint32_t map_count, int *out_pid) {
+    if (!name || name[0] != '/' || !name[1] || !out_pid || !argv_bytes ||
+        !argv_len || argv_len > RUNTIME_SPAWN_ARG_BYTES ||
+        !argv_bytes[0] || argv_bytes[argv_len - 1] != '\0') return -1;
+    uint32_t argc = 0;
+    for (uint32_t i = 0; i < argv_len; ++i)
+        if (argv_bytes[i] == '\0' && ++argc > RUNTIME_SPAWN_ARG_MAX) return -1;
+    const task_t *parent = task_current();
+    if (map_count > RUNTIME_SPAWN_MAP_MAX ||
+        (map_count && (!map || !parent || !parent->is_user || parent->thread_owner))) return -1;
+    for (uint32_t i = 0; i < map_count; ++i) {
+        if (map[i].child_fd < 3 || map[i].child_fd >= MAX_OPEN_FDS ||
+            !fd_is_ipc(&parent->fds, map[i].source_fd)) return -1;
+        for (uint32_t j = 0; j < i; ++j)
+            if (map[j].child_fd == map[i].child_fd) return -1;
+    }
+    return exec_spawn(name, argv_bytes, argv_len, map, map_count, 0, out_pid, 0);
+}
+
 int exec_webjs(web_ipc *ipc,int *out_pid){
     if(!ipc||!out_pid||!fpu_available())return -1;
-    return exec_spawn("web-js","",0,out_pid,ipc);
+    return exec_spawn("web-js", "", 0, 0, 0, 0, out_pid, ipc);
 }

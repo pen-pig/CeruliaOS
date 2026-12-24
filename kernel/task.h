@@ -54,6 +54,8 @@ typedef struct task {
     task_state_t state;
     uint32_t     ticks;          /* 剩余时间片 */
     uint32_t     switches;       /* 被调度到的次数（观测调度器是否真在工作） */
+    uint32_t     parent_pid;     /* creator process; zero if created by kernel */
+    uint64_t     started_ms, cpu_ms;  /* leader owns process-group accounting */
     char         name[16];
     fd_table_t   fds;            /* 本任务的文件描述符表（步骤 6b） */
 
@@ -84,6 +86,7 @@ typedef struct task {
     uint32_t     pin_low, pin_high;
     /* Leader counts worker file operations which must unwind before teardown. */
     uint32_t     file_reads, closing;
+    uint32_t     claimed_directory;  /* one exclusive directory, 0 = none */
 } task_t;
 
 /* 初始化任务表，并把当前执行流（kernel_main）登记为 0 号任务。
@@ -109,6 +112,13 @@ int task_has_live_threads(const task_t *owner);
 
 /* 按 pid 找任务（找不到返回 0） */
 task_t *task_find(int pid);
+/* Return a snapshot for the caller or its direct child. */
+/* Called under the filesystem operation lock (single active volume). */
+int task_directory_claimed(uint32_t directory);
+int task_claim_directory(task_t *owner, uint32_t directory);
+int task_process_info(task_t *caller, uint32_t pid, uint32_t *parent_pid,
+                      uint64_t *started_ms, uint64_t *cpu_ms);
+int task_process_rss_pages(task_t *caller, uint32_t pid, uint32_t *pages);
 
 /*
  * 用户进程退出（SYS_EXIT 调用，永不返回）：

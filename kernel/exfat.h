@@ -66,4 +66,6 @@ int exfat_read_dir_path(const char *path, exfat_dir_entry_t *entries, int max_en
  * 复用 exfat_resolve_leaf + exfat_find_entry，不复制第二套查找逻辑。 */
 int exfat_stat(const char *name, uint32_t *size, uint8_t *is_dir);
 
+uint32_t exfat_directory_identity(const char *path);
+
 #endif
